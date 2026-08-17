@@ -1,0 +1,27 @@
+policy_version: 1
+
+database:
+  dialect: postgres
+
+roles:
+  analyst:
+    allow:
+      - table: employee
+        operation: SELECT
+      - table: certification
+        operation: SELECT
+    sensitive:
+      - table: employee
+        column: salary
+        subject_key: id
+    min_cohort: 5
+    max_symmetric_difference: 1   # flag candidate supports within this Hamming distance of a prior support
+
+  admin:
+    allow:
+      - table: employee
+        operation: SELECT
+      - table: certification
+        operation: SELECT
+    sensitive: []       # admin is directly authorized to see row-level salary
+    min_cohort: 1

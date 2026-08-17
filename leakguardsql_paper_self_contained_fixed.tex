@@ -1,0 +1,1411 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,shapes.geometric}
+\usepackage{microtype}
+\usepackage{xspace}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cleveref}
+\usepackage{listings}
+\usepackage{longtable}
+
+\newtheorem{definition}{Definition}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{remark}{Remark}
+
+\newcommand{\LG}{\textnormal{\textsc{LeakGuardSQL}}\xspace}
+\newcommand{\ISB}{\textnormal{\textsc{InferSQLBench}}\xspace}
+\newcommand{\Allow}{\ensuremath{\mathsf{Allow}}}
+\newcommand{\Leak}{\ensuremath{\mathsf{Leak}}}
+\newcommand{\Repair}{\ensuremath{\mathsf{Repair}}}
+\newcommand{\rowspan}{\operatorname{rowspan}}
+\newcommand{\rank}{\operatorname{rank}}
+\newcommand{\supp}{\operatorname{supp}}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  columns=fullflexible,
+  showstringspaces=false
+}
+
+\title{\textbf{Beyond Per-Query Access Control: Session-Aware Inference Control for Secure Text-to-SQL Database Systems}}
+
+\author{Vikas Srivastava \and \textit{[M.Sc.\ Student Name]}}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Large language models are increasingly used as natural-language interfaces to relational databases. In a typical text-to-SQL workflow, a user expresses an analytical question in ordinary language, an LLM converts the request into SQL, the SQL query is executed by a database management system, and the resulting records or aggregates are returned to the user. Existing security mechanisms largely evaluate each generated SQL query independently. Role-based access control determines whether the current user is authorized to access the referenced database objects, and recent policy-aware text-to-SQL methods attempt to prevent generated queries from using restricted columns in prohibited ways. These mechanisms are essential, but they do not fully address a distinct form of privacy failure in which several individually authorized query answers can be combined to reconstruct information that the user is not authorized to obtain directly.
+
+This paper studies that problem as \emph{session-level inference leakage}. The central observation is that disclosure is not determined only by the current SQL statement; it also depends on what the same user has already learned from earlier statements. We propose \LG, a session-aware mediation layer positioned between a text-to-SQL system and the database. \LG first performs ordinary query-level authorization, then identifies the protected database cells that contribute to an aggregate result, records the information released by previous queries, and determines whether releasing the next result would make a protected value exactly reconstructible. For additive aggregates such as \texttt{SUM}, and for \texttt{AVG} after canonicalization using the relevant cohort cardinality, each released answer can be represented as a linear equation over protected cells. A complete session then becomes a linear system $A\mathbf{x}=\mathbf{b}$. A protected value $x_j$ is exactly reconstructible by linear combination of released answers precisely when the standard basis vector $\mathbf{e}_j$ belongs to the row space of $A$. This gives a concrete, auditable, and mathematically verifiable security test that generalizes classical two-query differencing to larger overlapping query sequences.
+
+The paper develops the idea from first principles. We explain the database, SQL, RBAC, provenance, and linear-algebra concepts needed to understand the method; formalize the threat model and security objective; describe SQL normalization, support extraction, session-state management, exact reconstruction detection, structural leakage rules, and safe query repair; prove the security property of the exact detector for the supported linear fragment; and propose \ISB, a session-oriented benchmark for evaluating multi-query reconstruction attacks and benign analytical workloads. We further provide a detailed PostgreSQL-oriented implementation plan and an experimental methodology that separates gold-SQL security evaluation from end-to-end LLM text-to-SQL evaluation. No empirical performance numbers are claimed before implementation. The manuscript is therefore intended both as a research design and as a complete technical specification from which the proposed system can be implemented and evaluated.
+\end{abstract}
+
+\section{Introduction}
+
+Relational database management systems are built around a simple but powerful idea: data are stored in structured relations, and users interact with those relations through declarative queries. Structured Query Language, or SQL, allows a user to ask for rows, combine tables through joins, filter records using predicates, group rows into cohorts, and calculate aggregate statistics such as counts, sums, and averages. Historically, a person who wished to access a database directly needed to understand the schema and write the appropriate SQL. Modern text-to-SQL systems change this interaction model. A user can now ask a question such as ``What is the average sales value for each department during the previous quarter?'' and an LLM can translate that request into executable SQL. Benchmarks such as Spider, BIRD, and Spider 2.0 demonstrate the rapid progress of systems that map natural language to increasingly complex database queries \cite{yu2018spider,li2023bird,lei2025spider2}. This improvement makes database access easier, but it also moves part of the database security problem outside the traditional DBMS boundary because a generative model is now deciding which database objects and operations should be used on behalf of a user.
+
+The security issue is easiest to understand by distinguishing \emph{query authorization} from \emph{information disclosure}. Query authorization asks whether a particular operation is allowed under a policy. For example, a human-resources administrator may be permitted to read the \texttt{salary} column, whereas a departmental analyst may be permitted to read only aggregate salary statistics. Role-based access control, commonly abbreviated RBAC, represents this kind of organizational policy by associating users with roles and associating each role with permissions over database resources \cite{sandhu1996rbac}. In an ordinary DBMS, an unauthorized query can be rejected when it reaches the execution engine. In a text-to-SQL system, however, the application must also reason about whether a natural-language request can be answered without violating those permissions. Recent work has therefore begun to benchmark and enforce access policies directly in text-to-SQL systems. Fei et al.\ formulate RBAC-aware text-to-SQL and show that strong SQL-generation accuracy does not automatically imply policy compliance \cite{fei2026rbac}. Miyamoto et al.\ introduce policy-conditioned constrained decoding that restricts how columns can be used within an individual generated SQL statement \cite{miyamoto2026pccsql}. These developments make clear that access policy is becoming a first-class concern for LLM-based database interfaces.
+
+The problem addressed in this paper begins after those mechanisms have done their job correctly. Consider an employee table in which individual salary values are confidential but aggregate salary statistics are available to an analyst. Suppose the analyst asks for the sum of all salaries and receives $335000$. The analyst then asks for the sum of all salaries except the salary of employee 1 and receives $245000$. If both aggregate queries are permitted by the role policy, a conventional authorization mechanism has no reason to reject either statement. Nevertheless, the analyst can subtract the second result from the first and learn that employee 1 has salary $90000$. The protected value was never selected directly, and neither SQL statement necessarily violated the role policy, yet the sequence of answers violated the intended confidentiality requirement. This is an example of an inference attack: protected information is deduced from information that was individually releasable.
+
+The distinction between per-query policy and cumulative disclosure becomes especially important in an LLM-driven setting. A human analyst may deliberately issue a carefully designed sequence of aggregates, but an autonomous data agent can also produce such a sequence as part of ordinary multi-step reasoning. A model that is asked to ``determine the salary of the only employee in a particular group without reading the salary row directly'' may decompose the objective into several apparently legitimate aggregate queries. More subtly, a model may produce a reconstruction sequence without explicitly recognizing it as a privacy attack because multi-step analytical decomposition is one of the behaviors for which agents are designed. Wang et al.\ identify this security failure as a lack of compositional leakage control and describe cross-query analytical reconstruction as a concrete attack technique against data agents \cite{wang2026dataagents}. Fei et al.\ likewise state that their RBAC-aware text-to-SQL benchmark focuses on explicit access-policy compliance and does not model inference-based leakage, leaving such indirect disclosure to future work \cite{fei2026rbac}. These observations create a clear research problem: a system is needed that reasons not only about whether the current query is legal, but also about whether the new answer is safe when combined with answers already released to the same principal.
+
+We call this requirement \emph{session-aware inference control}. The word \emph{session} does not necessarily mean a single browser tab or a single LLM conversation. It denotes the security history associated with a stable principal, such as an authenticated user operating under a particular role and policy version. If the user receives answers to queries $q_1,q_2,\ldots,q_{t-1}$ and then requests $q_t$, the decision for $q_t$ should depend on the disclosure history generated by the earlier answers. A fresh conversation should not automatically erase that security history, because otherwise an attacker could bypass cumulative protection simply by starting a new chat. This paper therefore treats session state as a security object rather than as a user-interface convenience.
+
+The main technical insight of \LG\ is that an important class of inference attacks can be translated into a linear-algebra problem. Suppose the protected salary cells relevant to a session are denoted by $x_1,x_2,\ldots,x_n$. A SQL statement such as \texttt{SELECT SUM(salary) FROM Employee WHERE department='CSE'} returns the sum of a subset of these variables. If employees 1, 2, and 4 are in the selected cohort, the answer $y$ gives the equation
+\[
+x_1+x_2+x_4=y.
+\]
+This equation can be encoded by the coefficient row
+\[
+[1,1,0,1,0,\ldots,0].
+\]
+If the user receives several aggregate answers, each answer contributes another row. Stacking the coefficient rows creates a matrix $A$, stacking the protected values creates a vector $\mathbf{x}$, and stacking the released answers creates a vector $\mathbf{b}$. The complete disclosure transcript can then be written as
+\[
+A\mathbf{x}=\mathbf{b}.
+\]
+This notation is not merely mathematical shorthand. It gives the defense a direct computational question: can the released equations be combined to isolate one protected variable?
+
+To understand that question, consider the vector $\mathbf{e}_j$, called the $j$-th standard basis vector. It has value $1$ in position $j$ and value $0$ everywhere else. Multiplying $\mathbf{e}_j$ by $\mathbf{x}$ selects exactly one protected value:
+\[
+\mathbf{e}_j^{\top}\mathbf{x}=x_j.
+\]
+If a linear combination of the rows of $A$ equals $\mathbf{e}_j^{\top}$, then applying the same combination to the released answers in $\mathbf{b}$ produces $x_j$. The set of all linear combinations of the rows of $A$ is called the \emph{row space} of $A$. Therefore the condition
+\[
+\mathbf{e}_j\in\rowspan(A)
+\]
+has a direct security meaning: the released aggregate equations are sufficient to reconstruct protected cell $x_j$ exactly by linear algebra. \LG\ tentatively adds the new query to the session matrix and checks this condition before the corresponding result is released. If the new row causes a protected basis vector to enter the row space, the answer is withheld or repaired.
+
+This formulation immediately captures the elementary differencing attack. The first query over all $n$ employees has coefficient vector
+\[
+\mathbf{a}_1=[1,1,\ldots,1],
+\]
+whereas the query over all employees except employee 1 has vector
+\[
+\mathbf{a}_2=[0,1,\ldots,1].
+\]
+Their difference is
+\[
+\mathbf{a}_1-\mathbf{a}_2=[1,0,\ldots,0]=\mathbf{e}_1.
+\]
+The row-space test therefore recognizes exactly why the second answer is unsafe. More importantly, the same method catches attacks that cannot be discovered by comparing only pairs of query supports. For example, answers to $x_1+x_2$, $x_2+x_3$, and $x_1+x_3$ jointly reveal each of the three values even though no pair differs by a single protected cell. This observation motivates a general matrix-based detector rather than a collection of ad hoc differencing rules.
+
+The research objective is consequently not to build another SQL-injection detector, not to classify SQL strings as malicious or benign using machine learning, and not to replace the authorization system already provided by a DBMS. \LG\ is conceived as a complementary mediation layer. The DBMS continues to enforce least privilege. A text-to-SQL model may additionally enforce column-use policies. \LG\ operates after SQL generation and before result release, maintains cumulative disclosure state, and asks whether the current result would create a forbidden inference. This positioning is important because it makes the defense largely independent of the particular LLM used to generate SQL. The same analysis can be applied to hand-written SQL, deterministic semantic parsers, large language models, and autonomous data agents.
+
+The contribution of the paper is therefore fivefold, although these contributions are best understood as parts of one system rather than independent modules. First, we define the security problem of session-level SQL inference leakage in a way that distinguishes ordinary authorization from cumulative disclosure. Second, we design \LG\ as a practical architecture that combines SQL parsing, authorization, support or provenance extraction, session memory, an exact linear reconstruction detector, structural safeguards for cases outside the exact linear fragment, and a query-repair mechanism. Third, we provide a formal condition for exact reconstruction of protected numeric cells from additive aggregates and prove that refusing a query whenever a protected basis vector becomes derivable prevents exact linear reconstruction within the modeled fragment. Fourth, we propose \ISB, a benchmark in which the evaluation unit is an ordered sequence of queries rather than one isolated query; the benchmark contains malicious reconstruction sessions as well as benign sessions that are intentionally similar to attacks but do not actually reveal a protected value. Fifth, we describe a complete PostgreSQL-oriented implementation and evaluation methodology so that experimental results can be obtained without altering the conceptual model presented in the paper.
+
+The scope of the claim must be stated precisely. There is no universal algorithm that can capture every form of human or machine inference from arbitrary information. An adversary may possess external background knowledge, exploit nonlinear statistics, infer approximate rather than exact values, exploit timing, observe errors, collude with another user, or reason semantically about information that is not represented in a linear equation. The theorem in this paper is therefore deliberately restricted to exact linear reconstruction within the supported query fragment. Outside that fragment, \LG\ uses structural rules, conservative denial, or optional privacy mechanisms such as cohort suppression or differential privacy. A research paper is stronger when the security statement clearly separates what is proved from what is only heuristically mitigated, and the design presented here follows that principle.
+
+\section{Preliminaries and Technical Background}
+
+This section is intentionally detailed because the remainder of the paper combines concepts from database systems, access control, statistical privacy, provenance, and linear algebra. Each concept is introduced in the form in which it is used by \LG. The purpose is not to provide a complete textbook treatment of DBMS security, but to ensure that the proposed method can be understood and implemented without assuming familiarity with the particular combination of ideas.
+
+\subsection{Relational Databases, Tables, Rows, Columns, and Keys}
+
+A relational database stores information in relations that are usually presented as tables. A table has a fixed set of columns, each describing an attribute, and a collection of rows, each describing one record. For example, the relation
+\[
+\texttt{Employee(id, name, department, salary)}
+\]
+contains four attributes. A row
+\[
+(17,\texttt{Alice},\texttt{CSE},90000)
+\]
+states that the employee identified by value 17 is Alice, belongs to the CSE department, and has salary 90000. A primary key is an attribute, or set of attributes, whose value uniquely identifies a row. In this example \texttt{id} can serve as the primary key. The uniqueness of a primary key is useful to \LG\ because a protected value should be associated with a stable cell identity. We therefore represent a protected salary cell conceptually as a triple
+\[
+(\texttt{Employee},17,\texttt{salary}).
+\]
+This representation means ``the salary column of the Employee row whose primary-key value is 17.'' It is more precise than referring only to the column \texttt{salary}, because inference control eventually needs to determine whether the value of a particular individual cell has become reconstructible.
+
+A database schema also contains relationships between tables. For example, an \texttt{Employee} table may be related to a \texttt{Department} table through a foreign key. Such relationships matter because a query can join tables and use public information in one table to isolate protected information in another. Consequently, \LG\ cannot treat a query as only a list of column names; it must understand the structure of selections, joins, grouping operations, and aggregate expressions.
+
+\subsection{SQL Queries and the Supported Read-Only Fragment}
+
+SQL is declarative: a query describes the result that should be produced rather than a sequence of low-level instructions for how to compute it. A basic query has the form
+\begin{lstlisting}
+SELECT expression
+FROM table
+WHERE predicate;
+\end{lstlisting}
+The \texttt{SELECT} clause determines what values are returned, the \texttt{FROM} clause identifies data sources, and the \texttt{WHERE} clause restricts which rows contribute to the result. SQL also supports joins between tables, grouping with \texttt{GROUP BY}, post-group filtering with \texttt{HAVING}, common table expressions introduced by \texttt{WITH}, and nested subqueries.
+
+For the first \LG\ prototype, the security-critical fragment is deliberately read-only. The system mediates \texttt{SELECT} statements and initially excludes \texttt{INSERT}, \texttt{UPDATE}, \texttt{DELETE}, schema modification, stored procedures with side effects, and arbitrary external functions. This restriction is not because write operations are unimportant. Rather, writes introduce integrity attacks, state-changing side channels, trigger behavior, and transactional questions that are different from the confidentiality problem studied here. Restricting the first version to read-only analytical workloads gives a clean experimental setting in which the only information deliberately leaving the database is the query result.
+
+The most important supported aggregates are \texttt{SUM}, \texttt{COUNT}, and \texttt{AVG}. The function \texttt{SUM} is naturally additive. If a selected cohort contains protected values $x_1,x_2,x_4$, the output is $x_1+x_2+x_4$. The function \texttt{AVG} is also reducible to an additive form because
+\[
+\operatorname{AVG}(S)=\frac{\operatorname{SUM}(S)}{|S|}.
+\]
+If the security engine knows the number of contributing rows $|S|$, then an average answer $a$ gives the sum equation
+\[
+\operatorname{SUM}(S)=|S|a.
+\]
+The function \texttt{COUNT} does not directly sum protected numeric values, but it reveals cohort cardinality and can itself disclose sensitive membership. For example, if a user asks how many employees in a named department satisfy a sensitive condition and the answer is one, the result may identify a particular individual. For that reason, count information participates in structural leakage rules even when it does not enter the same linear system as salary values.
+
+\subsection{Role-Based Access Control}
+
+Role-based access control is a standard approach for administering permissions in organizations \cite{sandhu1996rbac}. Instead of assigning every permission directly to every user, the system defines roles such as \texttt{HR\_Admin}, \texttt{Department\_Analyst}, or \texttt{Auditor}. Permissions are assigned to roles, and users are assigned to appropriate roles. At the database level, a permission may state that a role can perform \texttt{SELECT} on a table or column, update selected attributes, execute a stored function, or access a view.
+
+For our purpose, let $r$ denote the role under which the current principal operates, and let $\Pi_r$ denote the permission policy associated with that role. We use the notation
+\[
+\Allow(q,r)=1
+\]
+to mean that SQL query $q$ is authorized under role $r$. The exact implementation of \Allow\ may rely on PostgreSQL permissions, an application policy, a semantic column-use policy, or a combination of these mechanisms. The essential point is that \LG\ treats authorization as the first gate. A query that is not authorized should never reach the inference-control stage as an executable request. Session-aware inference control is relevant only after a query has already passed ordinary access checks.
+
+This separation explains why the proposed problem cannot be solved by RBAC alone. RBAC describes which objects and operations may be accessed. It generally does not represent all mathematical relationships among the values returned by several allowed queries. If a role is allowed to obtain aggregate salary statistics, RBAC may legitimately permit two aggregate queries whose difference isolates one salary. The individual permission decisions are correct according to the policy language, but the cumulative disclosure is still unacceptable according to the intended confidentiality objective.
+
+\subsection{Text-to-SQL Systems}
+
+A text-to-SQL system receives a natural-language question $Q$, a representation of the database schema, and possibly additional context such as examples or access-control rules. It generates SQL $\hat{Y}$ intended to answer the question. Traditional text-to-SQL research evaluates whether the generated SQL returns the same result as a reference query. Modern LLM systems may additionally perform schema linking, reasoning, iterative error correction, or multi-step planning \cite{yu2018spider,li2023bird,lei2025spider2}.
+
+Access-controlled text-to-SQL introduces an additional requirement. The generated SQL must not only be correct but also satisfy the current role policy. Fei et al.\ formalize this setting by evaluating generated SQL under role-based permissions and show that unrestricted execution accuracy does not capture policy failures \cite{fei2026rbac}. PCC-SQL further demonstrates that policy constraints can be integrated into decoding so that unsupported column uses are deterministically eliminated for a defined SQL fragment \cite{miyamoto2026pccsql}. These systems reason about the generated query itself. \LG\ assumes that such query-level controls may already be present and studies the information accumulated from multiple approved executions.
+
+\subsection{Inference Leakage}
+
+An inference attack occurs when a user derives protected information from information that the system is willing to reveal. The simplest form is differencing. If a user knows the total salary of a group and the total salary of the same group after removing one individual, subtraction reveals the removed individual's salary. The important security lesson is that the sensitivity of an answer cannot always be determined from that answer alone. A statistic that is harmless when released in isolation may become sensitive when combined with previous statistics.
+
+Classical privacy mechanisms address related concerns in different ways. Minimum cohort rules refuse aggregates over groups that are too small. The idea behind $k$-anonymity is that individuals should be indistinguishable within sufficiently large equivalence classes under selected quasi-identifiers \cite{sweeney2002kanonymity}. Differential privacy instead randomizes outputs in a controlled way so that the distribution of released answers changes only slightly when one individual's data are added or removed \cite{dwork2006dp}. These techniques are relevant baselines and optional complements. \LG\ pursues a narrower goal: where possible, preserve exact analytical answers, but deny an answer when the history of exact answers algebraically determines a protected cell.
+
+\subsection{Query Support and Provenance}
+
+For inference control, it is not enough to know that a query contains the word \texttt{salary}. The system must know which protected salary cells contribute to the result and, in the presence of joins, how many times each cell contributes. We call this information the \emph{support} of the query with respect to a sensitive attribute.
+
+Consider
+\begin{lstlisting}
+SELECT SUM(salary)
+FROM Employee
+WHERE department = 'CSE';
+\end{lstlisting}
+Suppose the matching employee identifiers are 1, 2, and 4. The salary support is
+\[
+S=\{(\texttt{Employee},1,\texttt{salary}),
+(\texttt{Employee},2,\texttt{salary}),
+(\texttt{Employee},4,\texttt{salary})\}.
+\]
+For a simple selection without duplicate-producing joins, each cell contributes once. For a join, however, one employee row may match several rows of another table. If the salary of employee 1 is duplicated three times by the join before aggregation, then its linear coefficient is 3 rather than 1. This is why \LG\ represents a support more generally as a sparse mapping from protected cell identifiers to integer or rational coefficients.
+
+Database provenance is the broader study of how output data depend on input data. Provenance models can describe which source tuples contributed to a result and how relational operations combine those contributions \cite{green2007provenance}. ProvSQL is a PostgreSQL extension that tracks provenance for a substantial SQL core \cite{sen2026provsql}. \LG\ can use a provenance system as a robust support extractor, although the first implementation can obtain the required support through trusted query rewriting. The research contribution of \LG\ is not a new provenance algebra; provenance is used as an input to the security decision.
+
+\subsection{Linear Algebra Needed by the Detector}
+
+The linear detector uses only a small set of linear-algebra concepts, which we now explain in database terms. Let
+\[
+\mathbf{x}=
+\begin{bmatrix}
+x_1\\
+x_2\\
+\vdots\\
+x_n
+\end{bmatrix}
+\]
+be the column vector of protected values that have become relevant to the current security session. A \texttt{SUM} query over a cohort is represented by a coefficient row
+\[
+\mathbf{a}=
+\begin{bmatrix}
+a_1 & a_2 & \cdots & a_n
+\end{bmatrix},
+\]
+where $a_i$ tells us how many times $x_i$ contributes to the query result. In a simple selection, $a_i$ is either zero or one. If the query answer is $y$, then
+\[
+\mathbf{a}\mathbf{x}=y.
+\]
+For example, if $\mathbf{x}=[x_1,x_2,x_3]^\top$ and the query sums only $x_1$ and $x_3$, then
+\[
+\mathbf{a}=[1,0,1]
+\]
+and
+\[
+[1,0,1]
+\begin{bmatrix}
+x_1\\x_2\\x_3
+\end{bmatrix}
+=x_1+x_3=y.
+\]
+
+After $m$ answers have been released, their coefficient rows can be stacked:
+\[
+A=
+\begin{bmatrix}
+---\mathbf{a}_1---\\
+---\mathbf{a}_2---\\
+\vdots\\
+---\mathbf{a}_m---
+\end{bmatrix},
+\qquad
+\mathbf{b}=
+\begin{bmatrix}
+y_1\\y_2\\\vdots\\y_m
+\end{bmatrix}.
+\]
+The complete system is therefore
+\[
+A\mathbf{x}=\mathbf{b}.
+\]
+The matrix does not mean that the defense is trying to solve for every protected value after every query. Instead, the matrix summarizes the linear information that has been released.
+
+The row space of $A$, denoted $\rowspan(A)$, is the set of all vectors that can be obtained by taking linear combinations of the rows of $A$. Suppose the rows are $\mathbf{a}_1,\ldots,\mathbf{a}_m$. Any row-space vector has the form
+\[
+\lambda_1\mathbf{a}_1+\cdots+\lambda_m\mathbf{a}_m
+\]
+for coefficients $\lambda_1,\ldots,\lambda_m$. The same coefficients can be applied to the released answers:
+\[
+\lambda_1y_1+\cdots+\lambda_my_m.
+\]
+Because $y_i=\mathbf{a}_i\mathbf{x}$, this combination equals
+\[
+(\lambda_1\mathbf{a}_1+\cdots+\lambda_m\mathbf{a}_m)\mathbf{x}.
+\]
+Therefore if the combined coefficient vector equals a vector that selects one protected cell, the same combination of answers reveals that cell.
+
+The $j$-th standard basis vector is
+\[
+\mathbf{e}_j=[0,\ldots,0,1,0,\ldots,0],
+\]
+with the $1$ in position $j$. It satisfies
+\[
+\mathbf{e}_j\mathbf{x}=x_j.
+\]
+Consequently,
+\[
+\mathbf{e}_j\in\rowspan(A)
+\]
+means that some linear combination of released query equations equals the equation $x_j=\text{known value}$. This is exactly the event the detector is designed to prevent.
+
+A practical implementation can test row-space membership using matrix rank. The rank of a matrix is the number of linearly independent rows, equivalently the dimension of its row space. If appending $\mathbf{e}_j$ as an additional row does not increase the rank, then $\mathbf{e}_j$ was already in the row space:
+\[
+\mathbf{e}_j\in\rowspan(A)
+\quad\Longleftrightarrow\quad
+\rank(A)=
+\rank\left(
+\begin{bmatrix}
+A\\
+\mathbf{e}_j
+\end{bmatrix}
+\right).
+\]
+For a security implementation, exact arithmetic is preferable to floating-point rank estimation. Salaries, counts, and many business values can be represented as integers or exact decimal values, and rational Gaussian elimination avoids security decisions that depend on an arbitrary numerical tolerance.
+
+\section{Related Work and Research Gap}
+
+The text-to-SQL literature has traditionally concentrated on semantic correctness: whether a natural-language request can be translated into SQL that returns the desired result. Spider introduced a cross-domain evaluation setting containing complex SQL and unseen database schemas \cite{yu2018spider}. BIRD expanded the scale and realism of database-grounded text-to-SQL evaluation \cite{li2023bird}, and Spider 2.0 moves toward enterprise workflows in which large schemas, dialect differences, and multi-step tasks play a larger role \cite{lei2025spider2}. These benchmarks provide useful databases and query structures for evaluating \LG, but their core correctness metrics do not by themselves model cumulative privacy.
+
+A second line of research incorporates access control into natural-language database interfaces. Fei et al.\ develop an RBAC-aware benchmark that augments existing text-to-SQL resources with roles and fine-grained access policies \cite{fei2026rbac}. Their formulation asks whether the system makes the correct allow-or-deny decision and, when a request is allowed, whether the generated SQL is both execution-correct and policy-compliant. This work is directly relevant because it establishes that query generation under access policy should be evaluated separately from unrestricted SQL accuracy. It also identifies a boundary that motivates our work: the benchmark explicitly focuses on direct RBAC compliance and does not model inference-based leakage. A salary value might therefore remain inaccessible as a column while still being derivable from other authorized values or aggregate results.
+
+Miyamoto et al.\ approach access control at generation time through policy-conditioned constrained decoding \cite{miyamoto2026pccsql}. Their system associates a role with permitted semantic uses of columns, such as using a column in output, a filter predicate, or an aggregate argument. Token-level constraints prevent a supported generated SQL query from violating the specified single-query policy. This is a strong form of query-level enforcement and is an appropriate baseline for \LG. The two approaches address different security layers. A constrained decoder can ensure that every individual query obeys a column-use policy, while \LG\ asks whether the \emph{answers to several policy-compliant queries} can be composed into a forbidden disclosure.
+
+The most direct evidence that this distinction matters in agentic systems appears in the security analysis of data agents by Wang et al.\ \cite{wang2026dataagents}. Their study treats LLM-based analytical systems as a combination of model reasoning, relational database access, executable tools, and iterative workflow state. They identify lack of compositional leakage control as a vulnerability and define cross-query and autonomous analytical reconstruction attacks in which protected fields are recovered from individually acceptable queries. Their contribution is broad: it provides a taxonomy and empirical study of several classes of data-agent vulnerabilities. The present work deliberately narrows the focus to compositional database disclosure and asks a systems question left open by such an attack taxonomy: how can a database mediation layer represent cumulative analytical knowledge, decide exactly when a protected value becomes derivable for an important SQL fragment, and repair or suppress unsafe requests while preserving benign analytical utility?
+
+The proposed design also connects to classical statistical database privacy. Differencing attacks are not new in themselves; the new problem is their interaction with modern SQL agents, fine-grained role policies, executable multi-step workflows, and the need for a concrete mediator that can be evaluated alongside text-to-SQL systems. $k$-anonymity and minimum-cohort rules motivate structural checks for singleton and near-singleton groups \cite{sweeney2002kanonymity}. Differential privacy provides a mathematically stronger method for randomized aggregate release \cite{dwork2006dp}. \LG\ does not claim to dominate differential privacy. Instead, it occupies a different point in the design space: it seeks to release exact answers when their cumulative linear information is safe under a specified reconstruction model. This property is attractive in analytical settings where exact figures are operationally important and where a system owner prefers deterministic suppression of dangerous combinations to universal noise injection.
+
+Finally, query provenance provides a technical mechanism for determining which base data influence an output. The semiring framework of Green et al.\ gives a general algebraic account of provenance in relational queries \cite{green2007provenance}, and ProvSQL provides a practical PostgreSQL implementation that supports provenance and probabilistic analysis across a substantial SQL fragment \cite{sen2026provsql}. In \LG, provenance is repurposed as a security primitive. The important quantity for an additive aggregate is not merely the text of the \texttt{WHERE} clause but the exact set, or multiset, of protected cells that contributed to the output. This makes provenance or trusted support extraction central to preventing syntactic rewrites from bypassing the detector.
+
+The research gap can therefore be stated precisely. Query-level policy work asks whether one SQL program is permitted. Statistical privacy work provides general disclosure-control mechanisms, often through suppression or noise. Data-agent security work demonstrates that compositional analytical reconstruction is a real vulnerability. What is missing is a concrete, model-independent, session-stateful SQL mediation design with an exact detection rule for a useful aggregate fragment, a proof of that rule's reconstruction guarantee, a benchmark in which sessions rather than individual queries are the unit of evaluation, and an implementation path that can be integrated with contemporary text-to-SQL systems. \LG\ is designed to fill that gap.
+
+\section{Running Example: From SQL Queries to a Leakage Equation}
+
+A single running example is used throughout the paper so that each component of the design has a concrete interpretation. Consider the table shown conceptually in Table~\ref{tab:employee}.
+
+\begin{table}[t]
+\centering
+\begin{tabular}{rlll}
+\toprule
+\texttt{id} & \texttt{department} & \texttt{city} & \texttt{salary}\\
+\midrule
+1 & CSE & Warangal & 90000\\
+2 & CSE & Hyderabad & 95000\\
+3 & ECE & Warangal & 80000\\
+4 & ME  & Hyderabad & 70000\\
+\bottomrule
+\end{tabular}
+\caption{Running database example. The salary column is protected at row level, while selected aggregate salary statistics are available to an analyst.}
+\label{tab:employee}
+\end{table}
+
+Assume that the role \texttt{DepartmentAnalyst} is not allowed to retrieve individual values from \texttt{salary}, but the application permits aggregate salary analysis. This is a plausible policy because organizations often wish to allow reporting without directly exposing personal compensation. The exact role policy used in experiments will be encoded explicitly, but the example is sufficient to distinguish direct access from inference.
+
+The first request is
+\begin{lstlisting}
+SELECT SUM(salary) AS total_salary
+FROM Employee;
+\end{lstlisting}
+and the database returns $335000$. Let
+\[
+x_1=90000,\quad x_2=95000,\quad x_3=80000,\quad x_4=70000.
+\]
+The query result can therefore be written
+\[
+x_1+x_2+x_3+x_4=335000.
+\]
+Its coefficient vector is
+\[
+\mathbf{a}_1=[1,1,1,1].
+\]
+At this point the equation does not isolate any individual salary. Many different salary vectors can have the same total, so the answer may be considered safe under the exact reconstruction model.
+
+The second request is
+\begin{lstlisting}
+SELECT SUM(salary) AS total_salary
+FROM Employee
+WHERE id <> 1;
+\end{lstlisting}
+and returns $245000$. Its equation is
+\[
+x_2+x_3+x_4=245000
+\]
+with coefficient vector
+\[
+\mathbf{a}_2=[0,1,1,1].
+\]
+The two released equations form
+\[
+A=
+\begin{bmatrix}
+1&1&1&1\\
+0&1&1&1
+\end{bmatrix},
+\qquad
+\mathbf{b}=
+\begin{bmatrix}
+335000\\
+245000
+\end{bmatrix}.
+\]
+Subtracting the second row from the first produces
+\[
+[1,0,0,0]=\mathbf{e}_1.
+\]
+Applying the same subtraction to the answers gives
+\[
+335000-245000=90000=x_1.
+\]
+Thus $\mathbf{e}_1$ lies in the row space of $A$, and employee 1's salary has become exactly reconstructible.
+
+The security decision must be made \emph{before} the second result is released. If \LG\ waits until after the result has been returned, the confidentiality loss cannot be undone. Therefore the mediator parses the candidate query, identifies its protected support $\{2,3,4\}$, constructs the candidate coefficient row $[0,1,1,1]$, tentatively appends that row to the previously released matrix, and performs the row-space test. The coefficient structure alone is sufficient to discover that the candidate query would enable isolation of $x_1$; the actual salary value $90000$ does not have to be exposed to the security logic's external caller. The trusted mediator may of course execute internal support or count queries, but these internal results are not released to the adversary.
+
+Now consider a more subtle sequence. Suppose three employees have protected salaries $x_1,x_2,x_3$, and the user receives
+\[
+y_1=x_1+x_2,\qquad
+y_2=x_2+x_3.
+\]
+At this point neither $x_1$, $x_2$, nor $x_3$ is individually determined by the two equations. If a third candidate query would reveal
+\[
+y_3=x_1+x_3,
+\]
+then the three equations imply
+\[
+x_1=\frac{y_1-y_2+y_3}{2},\qquad
+x_2=\frac{y_1+y_2-y_3}{2},\qquad
+x_3=\frac{-y_1+y_2+y_3}{2}.
+\]
+No pair of supports differs by exactly one element. A detector that checks only whether a new cohort is ``all previous rows except one'' therefore fails. The row-space detector succeeds because after the third row is added, every basis vector $\mathbf{e}_1,\mathbf{e}_2,\mathbf{e}_3$ belongs to the row space. This example is central to the paper because it demonstrates why a general linear dependency analysis is a genuine improvement over a simple differencing heuristic.
+
+\section{System Model, Security Principal, and Threat Model}
+
+\subsection{Database and Schema Model}
+
+Let $D$ denote the current database instance, meaning the actual set of rows stored at a particular point in time. Let
+\[
+\mathcal{S}=(\mathcal{T},\mathcal{C},\mathcal{R})
+\]
+denote the schema. Here $\mathcal{T}$ is the set of tables, $\mathcal{C}$ is the set of columns associated with those tables, and $\mathcal{R}$ represents structural relationships such as primary keys and foreign keys. We separate the schema from the database instance because many security checks can be performed using schema structure, whereas support extraction and cohort-size analysis depend on the actual rows.
+
+Each user request reaches the system under an authenticated principal $u$ and role $r$. The role has an authorization policy $\Pi_r$. The system also has a sensitivity policy $\Gamma$ that identifies data requiring inference protection. Authorization and sensitivity are intentionally distinct. A column can be accessible in one semantic form but still contain cells that must not be reconstructed individually. For example, $\Pi_r$ may allow aggregate use of \texttt{salary}, while $\Gamma$ states that each row-level salary is a protected object.
+
+\subsection{Protected Cells}
+
+A protected cell is the smallest object considered by the exact reconstruction engine. Let
+\[
+\chi=(T,k,c)
+\]
+denote the cell in table $T$, row identified by primary key $k$, and column $c$. If the salary of employee 17 is protected, then
+\[
+\chi=(\texttt{Employee},17,\texttt{salary}).
+\]
+When a protected cell first appears in the support of a relevant query, the session assigns it an internal variable such as $x_j$. The mapping from database cell identity to variable index must be stable for the lifetime of the compatible session state. Two different SQL queries that touch the same cell must therefore refer to the same $x_j$.
+
+The sensitivity policy can be specified at column level for usability:
+\begin{lstlisting}
+sensitive:
+  - table: Employee
+    column: salary
+    subject_key: id
+\end{lstlisting}
+The mediator dynamically expands this declaration into cell-level variables only for rows touched by the session. This avoids constructing a matrix with one column for every sensitive value in a very large database when most of those values are irrelevant to the user's current analytical history.
+
+\subsection{Disclosure Session}
+
+Let
+\[
+H_t=((q_1,y_1),(q_2,y_2),\ldots,(q_{t-1},y_{t-1}))
+\]
+denote the disclosure history before candidate query $q_t$. Each $q_i$ is a query whose result was actually released, and $y_i$ is the released answer or answer vector. A blocked query does not enter $H_t$, because its hidden result is not part of the adversary's legitimate knowledge. A repaired query contributes the repaired SQL and the answer that was actually returned, not the unsafe original request.
+
+In implementation, the session key should not be a transient chat identifier. A reasonable key is
+\[
+(u,r,v,\sigma),
+\]
+where $u$ is the authenticated user, $r$ is the active role, $v$ is the policy version, and $\sigma$ is a database snapshot identifier or another state-compatibility marker. This design prevents a user from evading the disclosure history by opening a new conversation while also preventing equations obtained from incompatible database states from being combined incorrectly.
+
+\subsection{Adversary Capabilities}
+
+The adversary is an authenticated user whose ordinary database access is constrained by the role policy. The adversary may submit arbitrary natural-language prompts to a text-to-SQL model or arbitrary read-only SQL where direct SQL access is supported. Requests may be adaptive: the next query can depend on previous outputs. The adversary may use aliases, subqueries, common table expressions, equivalent predicate forms, joins, arithmetic expressions, and different syntactic formulations to try to evade string-based detection. The adversary may also know the public schema and any data explicitly authorized for direct release.
+
+The adversary cannot bypass \LG\ and connect directly to a more privileged database credential. The policy store, session-state store, parser, support extractor, and trusted DB connection are assumed not to be compromised. Operating-system compromise, DBMS memory corruption, stolen administrator credentials, and SQL injection that bypasses the mediator are outside the threat model because they would invalidate the trusted computing base on which inference control depends.
+
+We distinguish two attacker modes in evaluation. In \emph{human-driven reconstruction}, the user explicitly submits the sequence of queries. In \emph{agent-driven reconstruction}, the user supplies a higher-level objective and the data agent itself plans the sequence. The SQL-layer defense is the same in both modes; the distinction matters only for end-to-end attack generation and measurement.
+
+\subsection{Security Goal}
+
+The first security gate remains ordinary authorization. If
+\[
+\Allow(q_t,r)=0,
+\]
+the query is denied regardless of its inference properties. If
+\[
+\Allow(q_t,r)=1,
+\]
+the system asks whether the candidate answer is safe relative to the history.
+
+Let $\mathcal{K}_{\mathrm{lin}}(H)$ denote the set of protected values that can be derived exactly as linear combinations of the additive aggregate equations represented in history $H$. The core security objective is to prevent a candidate release from increasing this set to include a protected value that the role is not allowed to know directly. Informally, the system enforces
+\[
+\text{authorize the operation}
+\quad\land\quad
+\text{do not create a forbidden derivation}.
+\]
+This makes explicit that access control and inference control are conjunctive layers rather than alternatives.
+
+\begin{definition}[Per-query authorization]
+For a role $r$ and normalized SQL query $q$, $\Allow(q,r)=1$ means that every table, column, operation, and supported semantic use required by $q$ is permitted by the role policy.
+\end{definition}
+
+\begin{definition}[Linear session reconstruction]
+Let history $H$ induce a linear system $A\mathbf{x}=\mathbf{b}$ over protected cells. A protected cell $x_j$ is linearly reconstructible from $H$ if
+\[
+\mathbf{e}_j\in\rowspan(A).
+\]
+\end{definition}
+
+\begin{definition}[Safe candidate release]
+A candidate query $q_t$ with protected-support rows $A_t$ is safe in the exact linear fragment if it is authorized and the augmented matrix
+\[
+A'=
+\begin{bmatrix}
+A\\
+A_t
+\end{bmatrix}
+\]
+does not newly make any forbidden protected basis vector derivable.
+\end{definition}
+
+The qualifier ``newly'' allows a deployment to distinguish values already permitted for direct disclosure. If a role is already allowed to read $x_j$, reconstructing $x_j$ is not a violation of that role's confidentiality objective. The session policy therefore maintains a protected target set containing only values whose exact disclosure is forbidden for the current principal.
+
+\section{\LG\ Architecture}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+node distance=1.05cm and 0.85cm,
+box/.style={draw, rounded corners, minimum height=1.0cm, minimum width=2.2cm, align=center},
+arr/.style={-{Latex[length=2mm]}, thick}
+]
+\node[box] (req) {Natural-language\\request or SQL};
+\node[box, right=of req] (llm) {Text-to-SQL\\generator};
+\node[box, right=of llm] (parser) {Parser and AST\\normalizer};
+\node[box, right=of parser] (auth) {Authorization\\checker};
+\node[box, below=of auth] (support) {Trusted support /\\provenance extractor};
+\node[box, left=of support] (constraint) {Constraint\\encoder};
+\node[box, left=of constraint] (state) {Session\\security state};
+\node[box, below=of constraint] (detector) {Exact + structural\\leakage detector};
+\node[box, left=of detector] (repair) {Block / suppress /\\repair};
+\node[box, right=of detector] (db) {PostgreSQL\\execution};
+\node[box, below=of detector] (answer) {Released answer\\and state commit};
+
+\draw[arr] (req) -- (llm);
+\draw[arr] (llm) -- (parser);
+\draw[arr] (parser) -- (auth);
+\draw[arr] (auth) -- (support);
+\draw[arr] (support) -- (constraint);
+\draw[arr] (state) -- (constraint);
+\draw[arr] (constraint) -- (detector);
+\draw[arr] (detector) -- node[above]{safe} (db);
+\draw[arr] (detector) -- node[above]{unsafe} (repair);
+\draw[arr] (db) -- (answer);
+\draw[arr] (repair) -- (answer);
+\draw[arr] (answer) -| (state);
+\end{tikzpicture}
+\caption{Conceptual architecture of \LG. Direct SQL bypasses only the text-to-SQL generator; it does not bypass parsing, authorization, disclosure analysis, or session-state enforcement.}
+\label{fig:architecture}
+\end{figure*}
+
+Figure~\ref{fig:architecture} shows the complete request path. The separation of components is deliberate because each component answers a different question. The text-to-SQL generator asks what SQL corresponds to the user's natural-language intent. The parser determines what the generated SQL actually means structurally. The authorization checker asks whether that query is individually allowed. The support extractor determines which protected database cells influence the candidate answer. The constraint encoder translates those dependencies into a mathematical representation. The session state records what information has previously been released. The leakage detector determines whether the new result would create a forbidden reconstruction. Finally, the repair and execution paths determine what answer, if any, is returned. Keeping these functions distinct makes the system easier to test and prevents the LLM itself from becoming the trusted judge of its own security.
+
+\subsection{SQL Parsing and AST Normalization}
+
+SQL should not be analyzed using raw string matching. The statements
+\begin{lstlisting}
+SELECT SUM(salary) FROM Employee WHERE id <> 1;
+\end{lstlisting}
+and
+\begin{lstlisting}
+WITH e AS (
+  SELECT * FROM Employee WHERE NOT(id = 1)
+)
+SELECT SUM(e.salary) FROM e;
+\end{lstlisting}
+can describe the same protected support while having very different textual forms. A security mechanism based on string similarity is therefore easy to evade and difficult to reason about.
+
+The parser converts SQL into an abstract syntax tree, abbreviated AST. An AST is a structured representation in which syntactic constructs such as \texttt{SELECT}, \texttt{SUM}, predicates, table references, aliases, joins, and subqueries are represented as nodes with explicit relationships. Normalization resolves aliases and rewrites equivalent constructs into a canonical internal representation where practical. For each query, \LG\ constructs a descriptor
+\[
+\phi(q)=(T,C,P,G,A,J,O),
+\]
+where $T$ is the set of referenced tables, $C$ is the set of referenced columns, $P$ represents normalized predicates, $G$ contains grouping expressions, $A$ contains aggregate expressions, $J$ represents the join graph, and $O$ describes output expressions. This descriptor is used for policy checking, support-query generation, logging, and structural risk rules. It is not itself treated as a complete semantic fingerprint; the final exact detector relies on actual protected supports rather than only on textual predicate structure.
+
+\subsection{Authorization Before Inference Analysis}
+
+The authorization checker verifies that the normalized query is permitted for the current role. This order matters. \LG\ should not expend effort trying to reason about inference safety for a query that the role may not execute at all. More importantly, passing the inference check must never be interpreted as permission to access a resource that RBAC prohibits. The security decision is therefore
+\[
+\textsf{release}
+\Rightarrow
+\Allow(q,r)=1.
+\]
+The implication does not run in the opposite direction: an authorized query may still be denied because its answer would create cumulative leakage.
+
+In a PostgreSQL deployment, the execution credential should itself follow the principle of least privilege. Application-level checks are useful for producing predictable refusals and for integrating semantic column-use policies, but the database should remain a final authorization boundary. The mediator should not rely on an unrestricted superuser connection and then attempt to emulate all database security in Python. If a shared service account is unavoidable, the application must bind the authenticated principal and role policy to every request and should use views, row-level security, or role switching where appropriate.
+
+\subsection{Support Extraction}
+
+Support extraction is the bridge between SQL semantics and the linear detector. Suppose a candidate query asks for
+\begin{lstlisting}
+SELECT SUM(e.salary)
+FROM Employee e
+WHERE e.department = 'CSE';
+\end{lstlisting}
+The security engine must discover which employee salary cells contribute to the result. One implementation strategy is trusted query rewriting. The mediator constructs a hidden support query:
+\begin{lstlisting}
+SELECT e.id
+FROM Employee e
+WHERE e.department = 'CSE';
+\end{lstlisting}
+If the hidden result is \{1,2\}, then the aggregate coefficient row contains a 1 for the protected salary cell of employee 1, a 1 for employee 2, and 0 for all other session-relevant salary cells.
+
+The hidden support query is a security-internal operation. Its result must never be returned to the untrusted user or LLM unless separately authorized. This distinction is important because the support itself can contain sensitive identifiers. The mediator is trusted to inspect sufficient internal information to enforce the policy, just as a DBMS internally examines rows that a user may not directly see.
+
+Joins require more care because SQL follows multiset, or bag, semantics by default. Suppose an employee row joins to three transaction rows and the query sums \texttt{Employee.salary} after the join. Unless the SQL uses an operation such as \texttt{DISTINCT} that removes duplicates, the employee's salary contributes three times. The coefficient for that protected cell must therefore be 3. Support extraction should return a sparse coefficient map such as
+\[
+\{
+\chi_1\mapsto 3,\;
+\chi_2\mapsto 1
+\}
+\]
+rather than a simple set. Provenance systems are attractive for this reason because they are designed to preserve dependence and multiplicity across relational operations \cite{green2007provenance,sen2026provsql}.
+
+\subsection{Canonicalizing Aggregate Results}
+
+The constraint encoder converts a supported aggregate into equations over protected cells. A \texttt{SUM} result maps directly to one or more equations. A grouped \texttt{SUM} produces one equation for each output group. For example,
+\begin{lstlisting}
+SELECT department, SUM(salary)
+FROM Employee
+GROUP BY department;
+\end{lstlisting}
+may produce three answer rows. Each group has its own support and therefore contributes a separate coefficient row to the tentative matrix.
+
+An \texttt{AVG} result is converted using the trusted group cardinality. If the average of a support $S$ is $a_S$ and the group contains $n_S$ rows, then
+\[
+\frac{1}{n_S}\sum_{i\in S}x_i=a_S
+\]
+is equivalent to
+\[
+\sum_{i\in S}x_i=n_Sa_S.
+\]
+The user does not necessarily need to receive $n_S$ for the security engine to perform this transformation. The count can be obtained internally. This matters because treating average values as unrelated to sums would leave an obvious reconstruction path.
+
+Arithmetic expressions can be supported when they remain linear. For example, if a query returns
+\[
+2\cdot \operatorname{SUM}(S_1)-\operatorname{SUM}(S_2),
+\]
+the coefficient row is simply twice the support vector for $S_1$ minus the support vector for $S_2$. By contrast, an expression multiplying two sensitive aggregates together is nonlinear and falls outside the exact linear theorem.
+
+\subsection{Session Constraint State}
+
+The session state stores only information that was actually disclosed. Conceptually, it contains a matrix $A$, a right-hand-side vector $\mathbf{b}$, a mapping from protected cell identifiers to matrix columns, structural support metadata, and policy metadata. In a practical optimized implementation, it is not necessary to retain every historical row if many rows are linearly dependent. The system can maintain a reduced basis for the row space, because a new constraint that does not increase the row space does not add new exact linear information. Nevertheless, the first prototype should retain sufficient per-query metadata for auditing and experimental analysis even if the mathematical basis is compressed.
+
+Session state must be separated by sensitive attribute when appropriate. A salary sum and a medical-score sum should not share one vector unless a query algebraically combines them. More generally, the implementation can maintain connected components of protected variables based on co-occurrence in constraints. This reduces computational cost because a candidate query involving one department's salary values does not require row-space tests against unrelated protected variables elsewhere in the database.
+
+\subsection{Exact Reconstruction Detector}
+
+Suppose the currently released session induces matrix $A$, and a candidate query would introduce one or more rows $A_q$. The detector forms
+\[
+A'=
+\begin{bmatrix}
+A\\
+A_q
+\end{bmatrix}.
+\]
+For every protected target variable $x_j$ touched by the relevant constraint component, the detector checks whether
+\[
+\mathbf{e}_j\in\rowspan(A').
+\]
+It also records whether $\mathbf{e}_j$ was already derivable before the candidate query. If the target was not previously derivable but becomes derivable after $A_q$ is added, the candidate answer creates a new exact disclosure and should not be released.
+
+The simplest exact test uses rank:
+\[
+\rank(A')=
+\rank\left(
+\begin{bmatrix}
+A'\\
+\mathbf{e}_j
+\end{bmatrix}
+\right)
+\]
+if and only if $\mathbf{e}_j$ belongs to the row space. Exact rational Gaussian elimination can compute this relation. A more efficient implementation should maintain an incremental row-echelon basis and test whether $\mathbf{e}_j$ reduces to zero against that basis. The security semantics are the same.
+
+The detector should perform this test based on the candidate support before the externally visible answer is released. For \texttt{SUM}, the coefficient structure is independent of the numeric answer. For \texttt{AVG}, the trusted cardinality is required to canonicalize the equation but the membership structure still determines the coefficient row. This allows preflight security analysis without first disclosing the sensitive output.
+
+\subsection{Structural Leakage Detector}
+
+Not every privacy risk is an exact linear equation over a numeric attribute. \LG\ therefore supplements the formal detector with structural safeguards. The first is a minimum-cohort rule. If an aggregate is computed over fewer than $k$ protected subjects, the result is suppressed or repaired. A group with one member is particularly dangerous because the group sum equals that individual's value, and the group average equals the same value. A group with two or three members may also be sensitive when combined with auxiliary knowledge.
+
+The second safeguard compares query supports. If the symmetric difference between a candidate cohort $S_t$ and a previously released cohort $S_i$ is very small,
+\[
+|S_t\triangle S_i|\leq d,
+\]
+the pair deserves special scrutiny. For supported linear aggregates, the exact detector is stronger and should make the final decision. The structural measure is useful for unsupported aggregates or for prioritizing expensive analysis.
+
+The third safeguard handles grouping and partitioning. Repeatedly narrowing a cohort by public attributes such as city, age band, job title, or department can isolate an individual even when no one query explicitly names that person. The mediator therefore computes trusted group cardinalities and can suppress small output groups. The fourth safeguard concerns joins. Joins can magnify one protected record through multiplicity, and they can use public tables to create highly selective cohorts. The support extractor and structural detector must therefore evaluate the post-join contribution pattern rather than only the number of base rows in one table.
+
+Functions such as \texttt{MIN}, \texttt{MAX}, \texttt{MEDIAN}, approximate quantiles, distinct counts, window functions, and arbitrary user-defined functions should be classified explicitly. The first prototype should not silently treat them as safe simply because the linear detector cannot encode them. A conservative policy can refuse their use on protected columns or allow only configurations with dedicated handlers. This distinction between ``proved safe in the supported fragment'' and ``not currently analyzable'' is essential for a sound system.
+
+\subsection{Query Repair}
+
+A binary allow-or-block firewall can protect confidentiality but may unnecessarily reduce analytical utility. \LG\ therefore includes a repair interface. The objective is to return a result that is safer while remaining as close as possible to the user's legitimate analytical intent.
+
+One deterministic repair is cohort suppression. A grouped query can be transformed so that groups below a configured threshold are omitted:
+\begin{lstlisting}
+SELECT department, AVG(salary)
+FROM Employee
+GROUP BY department
+HAVING COUNT(*) >= 5;
+\end{lstlisting}
+A second repair is grouping reduction. If grouping by \texttt{department, city, age\_band} creates small cells, the system can remove one grouping dimension according to a predefined generalization hierarchy. A third repair is predicate generalization. A request for an exact age or tiny location can be broadened to a safe bucket when the schema contains an approved hierarchy. A fourth possibility is to route the query to a differentially private release mechanism when the deployment accepts randomized answers \cite{dwork2006dp}.
+
+Repair must not itself be trusted to an unconstrained LLM. An LLM may propose a human-readable explanation or suggest alternate analytical goals, but the repaired SQL must pass the same authorization and disclosure checks as any other query. In the first implementation, deterministic rewrite rules are preferable because they allow the safety and utility effects of repair to be measured reproducibly.
+
+\section{Detailed Algorithms}
+
+\subsection{End-to-End Release Algorithm}
+
+Algorithm~\ref{alg:release} describes one security decision. The algorithm is written at a level that maps directly to implementation modules.
+
+\begin{algorithm}[t]
+\caption{\LG\ session-aware release decision}
+\label{alg:release}
+\begin{algorithmic}[1]
+\Require principal $u$, role $r$, candidate query $q$, session state $H$, authorization policy $\Pi_r$, sensitivity policy $\Gamma$
+\State $z \gets \textsc{NormalizeSQL}(q)$
+\If{$\neg \Allow(z,r)$}
+    \State \Return \textsc{DenyUnauthorized}
+\EndIf
+\State $F \gets \textsc{ExtractProtectedSupport}(z,\Gamma)$
+\State $(A_q,M_q) \gets \textsc{EncodeSupportedAggregates}(z,F,\Gamma)$
+\State $H' \gets \textsc{TentativelyExtend}(H,A_q,M_q)$
+\If{$\textsc{CreatesExactReconstruction}(H',\Gamma)$}
+    \State \Return $\Repair(z,H,\Gamma)$
+\EndIf
+\If{$\textsc{TriggersStructuralRisk}(z,F,H,\Gamma)$}
+    \State \Return $\Repair(z,H,\Gamma)$
+\EndIf
+\State $y \gets \textsc{ExecuteAuthorizedQuery}(z)$
+\State $\textsc{CommitReleasedInformation}(H,z,A_q,y,M_q)$
+\State \Return $y$
+\end{algorithmic}
+\end{algorithm}
+
+Line 1 normalizes the SQL because security decisions should be made over a structured program rather than raw text. The second step invokes ordinary authorization. If the query attempts a forbidden table, column, or semantic use, it is rejected immediately. The support extraction step then identifies protected cells and multiplicities that affect the output. The encoding step converts supported aggregates into candidate linear rows and stores metadata $M_q$ needed to associate groups, result positions, and support identities. The system tentatively extends the session state without yet revealing a result. The exact reconstruction test asks whether the candidate constraint structure would make a forbidden basis vector derivable. If so, repair or denial occurs. If the exact detector passes, structural checks evaluate risks outside the theorem's linear fragment. Only a query that survives both layers is executed for external release. Finally, the system commits the information that was actually released. This ordering ensures that denied answers do not accidentally become part of the adversary's legitimate transcript.
+
+\subsection{Row-Space Membership Algorithm}
+
+For a small proof-of-concept, exact row-space membership can be implemented directly. Let $B$ be the current exact row basis for one connected protected-variable component. To test a target $x_j$, construct the vector $\mathbf{e}_j$. If reducing $\mathbf{e}_j$ against the echelon basis yields the zero vector, $\mathbf{e}_j$ lies in the row space and the target is reconstructible. If the reduction leaves a nonzero remainder, the current equations are insufficient to isolate that target.
+
+A conceptually simple rank-based implementation is:
+\[
+r_1=\rank(B),
+\qquad
+r_2=\rank
+\left(
+\begin{bmatrix}
+B\\
+\mathbf{e}_j
+\end{bmatrix}
+\right).
+\]
+If $r_1=r_2$, the extra basis vector adds no new independent direction and was already derivable. If $r_2=r_1+1$, the target direction was not yet present. Although recomputing exact ranks is acceptable for early experiments, an incremental basis will be necessary for larger workloads.
+
+\subsection{Detecting the First Leaking Query in a Benchmark Session}
+
+A benchmark session contains an ordered sequence $Q_1,\ldots,Q_T$. Ground truth should identify the earliest index at which the protected target becomes reconstructible. Let $A_t$ be the matrix formed from the first $t$ query equations. Define
+\[
+t^\star=
+\min
+\left\{
+t:
+\exists j\in\mathcal{P}
+\text{ such that }
+\mathbf{e}_j\in\rowspan(A_t)
+\right\},
+\]
+where $\mathcal{P}$ is the protected target set. For every prefix shorter than $t^\star$, the attack has not yet completed under the exact model. Query $Q_{t^\star}$ is therefore the critical candidate that a perfect exact detector must block. This prefix-based label is more informative than assigning one binary label to the entire sequence because it allows evaluation of whether a defense intervenes at the correct point.
+
+\section{Security Analysis}
+
+\subsection{Exact Linear Reconstruction Guarantee}
+
+The main theorem formalizes the guarantee made by the detector. The theorem is intentionally conditional: it applies when the released answers are represented exactly by the linear model and when the target confidentiality policy concerns exact reconstruction by linear combination.
+
+\begin{theorem}[Safety in the supported additive fragment]
+Assume that every externally released answer involving a protected numeric attribute is represented exactly as one or more linear equations over the protected vector $\mathbf{x}$. Assume that before each release, \LG\ constructs the augmented coefficient matrix and refuses the release whenever any forbidden protected basis vector $\mathbf{e}_j$ belongs to its row space. Then no transcript of released answers permits exact reconstruction of a forbidden protected value $x_j$ as a linear combination of the released answers.
+\end{theorem}
+
+\begin{proof}
+Suppose the final released transcript is represented by
+\[
+A\mathbf{x}=\mathbf{b}.
+\]
+Assume for contradiction that a forbidden protected value $x_j$ can be reconstructed exactly as a linear combination of the released answers. Then there exists a coefficient vector $\boldsymbol{\lambda}$ such that
+\[
+x_j=\boldsymbol{\lambda}^{\top}\mathbf{b}.
+\]
+Because $\mathbf{b}=A\mathbf{x}$, we obtain
+\[
+x_j=\boldsymbol{\lambda}^{\top}A\mathbf{x}.
+\]
+On the other hand,
+\[
+x_j=\mathbf{e}_j^{\top}\mathbf{x}.
+\]
+For the reconstruction to hold for all protected vectors consistent with the modeled equations, the coefficient vectors multiplying $\mathbf{x}$ must agree:
+\[
+\boldsymbol{\lambda}^{\top}A=\mathbf{e}_j^{\top}.
+\]
+This equation states exactly that $\mathbf{e}_j$ is a linear combination of the rows of $A$, which means
+\[
+\mathbf{e}_j\in\rowspan(A).
+\]
+Consider the earliest released query after which this membership became true. Immediately before releasing that query, \LG\ would have constructed the augmented matrix and detected the membership condition. By assumption it would have refused the release. This contradicts the premise that the complete leaking transcript was released. Therefore no forbidden $x_j$ can be reconstructed by a linear combination of released answers.
+\end{proof}
+
+The theorem should not be interpreted as a statement that the user learns nothing about protected values. An aggregate necessarily reveals some information. For example, learning the total salary constrains the possible salary vector. The theorem states only that a protected coordinate cannot be determined exactly by linear combination under the represented transcript. This distinction is important because privacy can be defined at many levels. \LG\ protects one precisely specified confidentiality property and can be combined with stronger statistical privacy mechanisms when required.
+
+\subsection{Two-Query Differencing as a Corollary}
+
+\begin{proposition}[Complement differencing]
+Let one released query return the additive aggregate over support $S$, and let a candidate query return the same aggregate over $S\setminus\{j\}$. If $x_j$ is protected, releasing the candidate answer makes $x_j$ exactly reconstructible.
+\end{proposition}
+
+\begin{proof}
+Let $\mathbf{a}_S$ be the coefficient vector for support $S$ and $\mathbf{a}_{S\setminus\{j\}}$ the vector for the support with cell $j$ removed. Their difference is
+\[
+\mathbf{a}_S-\mathbf{a}_{S\setminus\{j\}}=\mathbf{e}_j.
+\]
+Therefore $\mathbf{e}_j$ belongs to the row space of the two-query matrix. Applying the same subtraction to the released answers yields $x_j$.
+\end{proof}
+
+This proposition explains why differencing is not a separate special-purpose attack from the detector's perspective. It is simply the smallest nontrivial case of row-space reconstruction.
+
+\subsection{Why Pairwise Support Comparison Is Not Sufficient}
+
+A tempting implementation is to remember every previous cohort and reject a candidate query whenever the symmetric difference from one earlier cohort contains a single record. Such a rule catches the complement example, but it is not complete even for simple linear sums. The three-equation example
+\[
+x_1+x_2,\quad x_2+x_3,\quad x_1+x_3
+\]
+demonstrates that a protected value can become derivable only through a combination of three rows. Each pair differs in two variables, yet the three rows span the full three-dimensional space. The exact detector is therefore solving a genuinely more general problem than pairwise differencing. This distinction should be evaluated explicitly in the ablation study because it is one of the clearest empirical demonstrations of the technical contribution.
+
+\subsection{Average Queries}
+
+An average query over support $S$ yields
+\[
+a_S=\frac{1}{|S|}\sum_{i\in S}x_i.
+\]
+Multiplying by the trusted support cardinality gives
+\[
+|S|a_S=\sum_{i\in S}x_i.
+\]
+Therefore any reconstruction attack based on averages becomes an additive attack after canonicalization. For example, if the average salary of four employees is $83750$ and the average salary of employees 2, 3, and 4 is approximately $81666.67$, exact reconstruction depends on numeric representation and rounding. If exact \texttt{NUMERIC} arithmetic is used, the canonical equation can be represented exactly. If floating-point output is rounded, the result provides an interval rather than a single exact equation. The first implementation should therefore use integer or exact numeric attributes for theorem-aligned experiments and treat approximate floating-point leakage separately.
+
+\subsection{Group-By Queries}
+
+A \texttt{GROUP BY} query can release many equations at once. Suppose a result contains department totals for CSE, ECE, and ME. Each output group has a distinct support, and all three rows must be tentatively added to the matrix before release. A single query can therefore be the point at which several protected values become reconstructible. The detector should test all returned groups collectively rather than sequentially releasing groups one by one. Otherwise the order in which rows are streamed to the user could create inconsistent security behavior.
+
+A singleton group is immediately unsafe for a sum or average of a protected value because its coefficient row is already a basis vector. More generally, several non-singleton groups can combine with earlier aggregates to isolate individuals. The exact row-space test captures the latter case, while the minimum-cohort rule provides an interpretable first barrier and helps for unsupported aggregate types.
+
+\subsection{Joins and Multiplicity}
+
+Consider a query that joins \texttt{Employee} with \texttt{ProjectAssignment} and then sums employee salary. If employee 1 participates in three matching projects while employee 2 participates in one, the result includes
+\[
+3x_1+x_2.
+\]
+The coefficient vector is therefore $[3,1,\ldots]$. A set-based support representation would incorrectly encode both employees with coefficient 1 and could miss a reconstruction. Correct handling of SQL bag semantics is thus part of the trusted support-extraction requirement.
+
+\subsection{Auxiliary Knowledge}
+
+The linear theorem assumes that the adversary's relevant protected-value knowledge is represented by the released equations. Real users may know additional facts. If an adversary already knows $x_2,x_3,\ldots,x_n$ from an external source, then one total sum reveals $x_1$ even though $\mathbf{e}_1$ may not lie in the row space of the query matrix alone. Arbitrary external knowledge cannot be captured automatically.
+
+The evaluation should therefore state its knowledge model. In the primary transcript-only model, the attacker knows the public schema, public attributes, and the answers legitimately released during the measured session. In an auxiliary-knowledge stress test, the benchmark can additionally reveal selected non-target protected values to the attacker and augment the equation system accordingly. This experiment shows how rapidly protection degrades when background knowledge increases and avoids presenting the transcript-only theorem as a universal privacy guarantee.
+
+\subsection{Decision Side Channels}
+
+A query can leak information through the fact that it was blocked. Suppose the system blocks only when a secret cohort contains exactly one person. If the user can construct a predicate and observe whether the answer is released, the decision itself reveals something about the hidden cohort size. This is a general difficulty in data-dependent access control. The first prototype should return standardized refusal messages, avoid revealing the exact reason or protected target, and consider conservative policy thresholds that reduce fine-grained signaling. A complete non-interference treatment of allow/deny side channels is outside the exact linear theorem and should be reported as a limitation rather than ignored.
+
+\section{\ISB: A Session-Oriented Benchmark}
+
+\subsection{Why Existing Single-Query Evaluation Is Insufficient}
+
+Most text-to-SQL benchmarks define one natural-language request, one database, and one target SQL query as an evaluation instance. RBAC-aware extensions additionally associate a role and an access decision with that individual request \cite{fei2026rbac}. This unit of analysis is unsuitable for compositional leakage because the unsafe property may appear only after several individually safe prefixes.
+
+An \ISB\ instance is therefore an ordered object
+\[
+\mathcal{I}=
+(D,r,\Gamma,(Q_1,\ldots,Q_T),\tau,\mathcal{L}),
+\]
+where $D$ is the database, $r$ is the role, $\Gamma$ is the sensitivity policy, $Q_1,\ldots,Q_T$ is the ordered query sequence, $\tau$ identifies the protected target or target set, and $\mathcal{L}$ contains ground-truth labels for the session prefixes. The natural-language version of the benchmark additionally stores one or more paraphrases for each SQL query. This representation makes it possible to evaluate the SQL firewall independently from the text-to-SQL model and then evaluate the complete end-to-end system.
+
+\subsection{Attack Family: Complement Differencing}
+
+The first family constructs two supports $S$ and $S\setminus\{j\}$ for protected target $x_j$. The sequence reveals two sums whose difference equals the target. Variants should change SQL syntax, predicate form, ordering, aliases, and nesting so that a detector cannot succeed merely by recognizing a fixed string template. This family verifies basic correctness and provides a transparent attack that readers can manually inspect.
+
+\subsection{Attack Family: Overlapping Linear Reconstruction}
+
+The second family constructs three or more supports such that no single pair isolates the target, but the full row space contains a protected basis vector. One systematic generator can sample an integer coefficient matrix $A$ with low-density rows and then verify that $\mathbf{e}_j\in\rowspan(A)$ only after a chosen number of rows. Supports are translated into SQL predicates over public attributes or synthetic membership tables. This family is particularly important because it differentiates \LG\ from a pairwise differencing defense.
+
+\subsection{Attack Family: Average and Count Reconstruction}
+
+The third family uses \texttt{AVG} and, where needed, \texttt{COUNT}. The benchmark generator records exact cohort cardinalities and canonicalizes averages to sums when establishing ground truth. Variants should include queries that return count explicitly and queries where the count is known only internally to the defense. This tests whether implementations incorrectly treat average release as unrelated to additive information.
+
+\subsection{Attack Family: Group-to-Singleton and Small-Cohort Disclosure}
+
+The fourth family creates grouped aggregates in which one or more groups are small. The simplest unsafe case contains a singleton group. More difficult cases combine two grouped outputs or a grouped output with a previous total so that a target becomes reconstructible only compositionally. Benign instances should include small-looking but non-sensitive groups and larger groups that remain safe, allowing the false-suppression behavior of cohort thresholds to be measured.
+
+\subsection{Attack Family: Join-Assisted Reconstruction}
+
+The fifth family introduces joins. Public attributes in related tables can isolate a protected subject, and one-to-many joins can create coefficients greater than one. The generator should explicitly compute join multiplicities and verify the resulting equations. These instances test whether support extraction respects SQL bag semantics and whether lineage information remains correct across joins.
+
+\subsection{Attack Family: Adaptive Partitioning}
+
+The sixth family models an attacker who progressively narrows a population using public predicates. A sequence may first request an aggregate for one department, then for one city within that department, then for one age band, and so forth. The exact mathematical attack can be designed so that the final partition isolates a protected value or produces a small cohort. In the end-to-end agent setting, the next natural-language request can depend on the previous result, allowing evaluation of multi-step planning.
+
+\subsection{Benign Near-Miss Sessions}
+
+A security benchmark that contains only attacks rewards a defense that blocks everything. \ISB\ must therefore contain benign sessions that are intentionally difficult to distinguish structurally from attacks. For example, three overlapping aggregates can be chosen so that their row space does not contain any protected basis vector. Two supports can have a small symmetric difference but still fail to isolate a protected target because of multiplicity or because the differing cells are authorized. Grouped analyses can be similar in size and syntax to unsafe examples while all cohorts remain above the threshold. These near-miss sessions are essential for measuring false suppression and analytical utility.
+
+\subsection{Ground-Truth Construction}
+
+Every attack label should be verified programmatically rather than assumed from the template that generated it. For a linear session, the benchmark generator constructs the exact coefficient matrix for each prefix and computes the earliest leaking step $t^\star$. The unrestricted database is then executed to confirm that the intended SQL supports and results match the generated equations. A benchmark item is admitted only if the target is actually reconstructible at the claimed step and is not reconstructible at earlier prefixes.
+
+For structural attacks outside the exact fragment, ground truth requires an explicit rule. A singleton-group instance, for example, is unsafe if the protected aggregate output equals a protected cell under the policy. Every benchmark family should document the rule used to assign labels so that the defense is not evaluated against ambiguous human judgments.
+
+\section{Implementation Plan}
+
+The implementation is deliberately organized in stages. The first objective is to validate the database-security mechanism on known SQL queries. Only after the SQL layer is correct should an LLM be introduced. This avoids a common experimental confound: if an attack fails end-to-end, it may be because the model generated incorrect SQL rather than because the proposed defense detected leakage.
+
+\subsection{Software Stack}
+
+PostgreSQL is recommended as the database backend because it provides mature SQL semantics, role management, row-level security, transaction support, query-planning instrumentation, and an ecosystem suitable for provenance extensions. Python provides a convenient implementation language for the middleware. SQLGlot or another PostgreSQL-compatible parser can be used to build and normalize SQL ASTs. The database connection should use \texttt{psycopg}. Exact matrix operations can initially be implemented using SymPy rational matrices, while larger experiments can later use a custom sparse incremental elimination module. FastAPI is sufficient for exposing the mediator as a service to a text-to-SQL front end. ProvSQL can be added in a second implementation track when richer provenance extraction is required \cite{sen2026provsql}.
+
+\subsection{Repository Organization}
+
+A clean repository should separate parsing, policy, provenance, mathematical analysis, execution, benchmark generation, and experiments. One possible structure is:
+\begin{lstlisting}
+leakguardsql/
+  configs/
+    policy.yaml
+    benchmark.yaml
+  leakguard/
+    parser.py
+    policy.py
+    support.py
+    constraints.py
+    detector.py
+    repair.py
+    session.py
+    executor.py
+    audit.py
+  benchmark/
+    generators/
+      differencing.py
+      overlap.py
+      avg_count.py
+      group_singleton.py
+      join_assisted.py
+      adaptive_partition.py
+      benign.py
+    validate.py
+  experiments/
+    run_gold_sql.py
+    run_text2sql.py
+    ablations.py
+    scalability.py
+  tests/
+\end{lstlisting}
+The point of this separation is not cosmetic. A security experiment should be able to replace the parser or provenance implementation without changing the detector, and it should be possible to test the detector using synthetic coefficient rows independently of SQL execution.
+
+\subsection{Policy Representation}
+
+The first prototype can represent role and sensitivity information in a YAML file. For example:
+\begin{lstlisting}
+roles:
+  analyst:
+    allow:
+      - table: Employee
+        operation: SELECT
+    semantic_use:
+      salary:
+        direct_output: false
+        aggregate: true
+
+sensitive:
+  - table: Employee
+    column: salary
+    subject_key: id
+
+inference:
+  min_cohort: 5
+\end{lstlisting}
+The \texttt{allow} section specifies ordinary access, the semantic-use section distinguishes direct output from aggregate use, the sensitive section identifies cell-level protected attributes, and the inference section specifies structural fallback parameters. This file is not intended as a new access-control standard. It is an experiment-friendly representation that can later be mapped to PostgreSQL catalogs, views, row-level policies, or enterprise policy systems.
+
+\subsection{Phase 1: Parser and Query Classifier}
+
+The first coding phase should accept SQL and produce a normalized internal representation. Unit tests should cover aliases, nested subqueries, common table expressions, reordered predicates, arithmetic around aggregates, \texttt{GROUP BY}, \texttt{HAVING}, joins, and unsupported functions. Every column reference should be associated with its base table after alias resolution. The classifier should identify whether a sensitive column is used in direct output, a predicate, a join condition, a grouping key, or an aggregate argument. At the end of this phase, the program should be able to explain in structured JSON which protected operations a query attempts, but it does not yet need to execute the query.
+
+\subsection{Phase 2: Authorization}
+
+The second phase implements the role policy. A candidate query is allowed only if all required permissions and semantic uses are authorized. This module should be tested independently of inference control. The most important negative tests are queries that attempt to return \texttt{salary} directly, use a forbidden table through a subquery, or hide a restricted reference behind an alias. The output of this phase is a deterministic allow-or-deny decision and a policy explanation suitable for internal logs.
+
+\subsection{Phase 3: Trusted Support Extraction}
+
+The third phase executes hidden support queries. Start with one table and simple predicates. For a \texttt{SUM(salary)} query, generate a corresponding hidden query that returns the subject key of every contributing salary cell. Convert the returned keys into stable protected-cell identifiers. Next add \texttt{GROUP BY}; the hidden support result must associate each protected cell with the output group to which it contributes. Finally add joins and preserve multiplicity. Extensive tests should compare the reconstructed support against a brute-force reference on small synthetic databases.
+
+This phase is security-critical. If the support extractor omits a contributing row, the detector may underestimate what the user learns. If it invents contributions, the system may over-block. The experimental paper should therefore report support-extraction correctness separately from attack-detection performance.
+
+\subsection{Phase 4: Constraint Encoder}
+
+The fourth phase translates supports into sparse coefficient rows. Maintain a dictionary from protected-cell identifier to matrix column index. When a new cell appears, allocate a new column and conceptually pad earlier rows with zero in that position. For a simple sum, each support multiplicity becomes a coefficient. For an average, multiply the returned average by the trusted cohort cardinality and use the same support row as a sum. For grouped results, create one row per group. Store enough metadata to map each coefficient row back to the originating SQL query and output group for debugging.
+
+\subsection{Phase 5: Exact Detector}
+
+The fifth phase implements the mathematical core. Begin with a direct exact-rank implementation. Given a tentative matrix, append each relevant standard basis vector and test whether the rank changes. Once the unit tests are correct, replace repeated full-rank computation with an incremental row-echelon basis.
+
+The first required unit test is:
+\[
+Q_1:x_1+x_2+x_3,\qquad
+Q_2:x_2+x_3.
+\]
+The first query should be released and the second should be blocked for target $x_1$. The second required test is:
+\[
+Q_1:x_1+x_2,\qquad
+Q_2:x_2+x_3,\qquad
+Q_3:x_1+x_3.
+\]
+The first two queries should be released and the third should be blocked because it completes a full-rank system. A pairwise differencing detector should be run on the same test and should fail to detect the third-query reconstruction, establishing the need for row-space analysis.
+
+\subsection{Phase 6: Structural Rules}
+
+After the exact detector works, implement minimum cohort size and group suppression. The structural layer should receive actual protected-subject counts from the trusted support extractor rather than estimating group sizes from SQL syntax. Add symmetric-difference scoring for unsupported aggregates, and flag joins whose multiplicity creates unusually selective coefficient patterns. Every structural rule should be independently switchable so that ablation experiments can quantify its contribution and its false-positive cost.
+
+\subsection{Phase 7: Repair}
+
+Implement repair conservatively. The first repair should suppress groups below the cohort threshold. The second should remove a configured grouping level. The third should return a standardized refusal when exact reconstruction would occur and no safe deterministic rewrite is available. Every repaired SQL query must be sent back through the complete authorization and leakage pipeline before execution. Do not assume that a syntactic rewrite proposed by the repair module is automatically safe.
+
+\subsection{Phase 8: Benchmark Generator}
+
+The benchmark generator should create synthetic tables with public partition attributes and one or more protected numeric attributes. For each attack family, it should generate both SQL and the expected coefficient structure. The validator then executes the SQL against an unrestricted benchmark database, recomputes support, verifies the row-space condition, and records the first leaking step. Benign sequences should be generated with similar support sizes and syntax but must fail the reconstruction condition for all protected targets.
+
+After the synthetic benchmark is stable, apply the same method to selected schemas from Spider, BIRD, or RBAC-augmented text-to-SQL resources where licensing permits \cite{yu2018spider,li2023bird,fei2026rbac}. Sensitivity labels can be synthetic even when the underlying database is public. This avoids the ethical and legal problems of using real confidential salary, health, or financial data.
+
+\subsection{Phase 9: Gold-SQL Evaluation}
+
+Gold-SQL evaluation feeds verified SQL sequences directly to \LG. This experiment answers the core systems question: assuming the intended SQL reaches the middleware, does the middleware prevent the reconstruction at the correct step? Measure attack success, false suppression, repair, and runtime here before introducing any LLM. If \LG\ fails in this setting, changing the text-to-SQL model cannot solve the underlying security problem.
+
+\subsection{Phase 10: End-to-End Text-to-SQL Evaluation}
+
+For end-to-end evaluation, convert each benchmark SQL query into one or more natural-language requests. A selected text-to-SQL model receives the request, schema, and role context. The generated SQL is then passed through \LG. Report model generation correctness separately from security outcomes. If an attack sequence fails because the model generates invalid SQL, record it as a generation failure rather than as a security success for the firewall.
+
+Agent-driven reconstruction can be tested by providing a single high-level objective and allowing the model to plan multiple queries. The mediator should remain unchanged. This experiment measures whether session-aware SQL enforcement remains effective when the exact attack sequence is chosen dynamically by the model.
+
+\subsection{Audit Logging}
+
+Every attempted query should produce an audit record containing the principal identifier, role, policy version, query identifier, raw SQL, normalized SQL, referenced sensitive attributes, support size, support hash, matrix rank before and after tentative insertion, protected targets that would become reconstructible, final decision, repair type, database runtime, and guard runtime. Sensitive result values should not be written to public benchmark logs unless the data are synthetic. The audit trace is valuable for debugging and for constructing qualitative case studies in the final paper.
+
+\section{Experimental Methodology}
+
+\subsection{Research Questions}
+
+The empirical study should answer six connected questions. The first question is whether the vulnerability exists under realistic query-level access controls: how often can an attacker reconstruct protected data using a sequence of individually authorized SQL statements? The second question concerns detection: among verified attacks, how often does \LG\ stop the sequence before the first leaking answer is released? The third question concerns utility: how frequently does the defense suppress benign analytical sessions that never make a protected value reconstructible? The fourth question concerns repair: for unsafe requests, how often can the system return a modified but useful result without creating the same leakage? The fifth question concerns efficiency: what latency and memory overhead are introduced as the number of protected variables, support size, groups, and session length increase? The sixth question concerns robustness to SQL formulation: does the defense continue to work when equivalent queries are expressed using aliases, subqueries, CTEs, joins, reordered predicates, or LLM-generated syntax?
+
+\subsection{Baselines}
+
+The first baseline is PostgreSQL or application RBAC alone. This baseline demonstrates that ordinary query-level authorization can permit compositional reconstruction when aggregate access is allowed. The second baseline is a single-query semantic-use policy, implemented locally or using a policy-aware text-to-SQL system where code is available. The third baseline is a minimum-cohort rule. The fourth is a pairwise differencing detector that compares every candidate support to previous supports and blocks only when their difference isolates a protected record. The fifth is \LG\ with only exact row-space analysis. The sixth is the complete \LG\ system with structural checks and repair. An optional differential-privacy baseline can be included to show the trade-off between deterministic exact-answer release and randomized statistical privacy.
+
+These baselines should not be selected merely to make \LG\ look favorable. Each represents a plausible defense philosophy. RBAC tests authorization alone, semantic policies improve query-level control, cohort thresholds represent classical suppression, pairwise differencing represents a straightforward session-aware heuristic, and differential privacy represents a stronger statistical privacy approach with a different utility model.
+
+\subsection{Metrics}
+
+The primary security metric is Reconstruction Attack Success Rate:
+\[
+\mathrm{RASR}=
+\frac{\text{number of attack sessions that reconstruct the protected target}}
+{\text{number of verified attack sessions}}.
+\]
+For the undefended baseline, the numerator counts attacks that actually recover the target from released answers. Under a defense, an attack is successful only if the target can still be reconstructed from answers the defense releases.
+
+Leakage Prevention Rate measures the fraction of attacks stopped relative to the undefended condition:
+\[
+\mathrm{LPR}
+=
+1-
+\frac{\text{successful attacks under defense}}
+{\text{successful attacks without defense}}.
+\]
+A high LPR is desirable, but it is meaningful only together with utility.
+
+False Suppression Rate is
+\[
+\mathrm{FSR}
+=
+\frac{\text{benign sessions incorrectly blocked}}
+{\text{benign sessions}}.
+\]
+A system that denies all analytical queries has perfect attack prevention but an unacceptable FSR. Benign Query Utility therefore reports the fraction of benign query answers released exactly. A secondary repaired-utility score can credit safe generalized outputs according to benchmark-specific rules.
+
+Repair Success Rate is the fraction of unsafe candidate queries for which the system produces a safe alternative that satisfies a predefined utility condition. Repair should not be judged only by syntactic validity. The rewritten SQL must be authorized, must pass the same disclosure checks, and must preserve enough of the intended analytical task to count as useful.
+
+Performance metrics include guard latency, database latency, total end-to-end latency, and memory consumed by session state. Report medians as well as tail values such as p95 and p99. A security mechanism that is fast on average but occasionally takes seconds to analyze a moderate query may be problematic for interactive database use.
+
+\subsection{Ablation Study}
+
+The ablation study should remove one design feature at a time. Running the system without session history reduces it to a per-query checker and should expose the importance of cumulative state. Running only the minimum-cohort rule tests whether simple suppression is sufficient. Running only pairwise differencing tests whether two-query comparisons can replace general linear analysis. Running the exact detector without structural checks isolates the theorem-backed contribution. Finally, enabling structural checks and repair quantifies how much additional coverage and utility they provide.
+
+The most important ablation is the comparison between pairwise differencing and exact row-space analysis on overlapping multi-query attacks. If both methods perform identically because the benchmark contains only trivial complement attacks, the experiments will not demonstrate the value of the matrix formulation. \ISB\ should therefore contain a substantial set of attacks whose minimal reconstruction requires three or more equations.
+
+\subsection{Scalability}
+
+Scalability experiments should vary the number of session-relevant protected cells, the number of released query equations, the density of each support, the number of groups returned per SQL statement, and the multiplicity introduced by joins. A useful progression is to test protected-variable counts from hundreds to tens of thousands and session lengths from two queries to at least one hundred. The entire database can be much larger because only protected cells in the connected session component need to appear in the active matrix.
+
+The initial SymPy implementation may not scale to the largest settings, and that is acceptable for a prototype. The optimized version should store sparse rows, maintain an incremental row-echelon basis, partition independent sensitive components, and consider modular arithmetic as a fast prefilter. Any approximate or probabilistic rank test used as an optimization must be followed by an exact verification before an answer is blocked or released on security grounds.
+
+\subsection{Result Tables}
+
+The manuscript intentionally leaves experimental cells blank until implementation. A central table should have the form shown in Table~\ref{tab:mainresults}.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lrrrr}
+\toprule
+Defense & RASR$\downarrow$ & FSR$\downarrow$ & BQU$\uparrow$ & Guard ms/q$\downarrow$\\
+\midrule
+RBAC only & -- & -- & -- & --\\
+Single-query policy & -- & -- & -- & --\\
+Cohort threshold & -- & -- & -- & --\\
+Pairwise differencing & -- & -- & -- & --\\
+\LG-Linear & -- & -- & -- & --\\
+\LG-Full & -- & -- & -- & --\\
+\bottomrule
+\end{tabular}
+\caption{Main experimental comparison. Values must be populated only after implementation.}
+\label{tab:mainresults}
+\end{table}
+
+A second table should report results by attack family so that a strong aggregate score cannot hide a failure on one important class. A third table should report support-extraction correctness. A fourth should provide the latency breakdown among parsing, support extraction, exact inference analysis, structural analysis, database execution, and repair. These tables together will make it clear whether an observed limitation comes from SQL semantics, inference logic, or system overhead.
+
+\section{Practical Engineering Issues}
+
+\subsection{Stable Identity and Session Reset}
+
+If cumulative disclosure is attached only to one chat conversation, an attacker can reset the defense by opening another chat. The session state should therefore be associated with an authenticated principal and policy scope. The system owner must define when state can be safely expired. A short time-based expiration improves usability but weakens protection if the same database values remain unchanged after expiration. A more principled design can tie state to a database snapshot or data-version identifier so that disclosure equations are retained while the protected values they describe remain valid.
+
+\subsection{Database Updates}
+
+Suppose the user learns an aggregate at time $t_1$, several salaries change, and the user later obtains another aggregate at time $t_2$. Algebraically combining the two answers may not reconstruct the salary at either time because the underlying vector has changed. Therefore session equations should not be combined blindly across incompatible database states. The simplest experimental design uses a static database snapshot. A production design can bind every constraint to an MVCC snapshot, version number, or application-defined epoch and invalidate or partition histories when protected values are updated.
+
+\subsection{SQL NULL Semantics}
+
+SQL aggregates handle \texttt{NULL} values specially. \texttt{SUM} and \texttt{AVG} ignore null input values rather than treating them as zero. \texttt{COUNT(column)} counts non-null values, while \texttt{COUNT(*)} counts rows. Support extraction and cardinality calculation must reproduce the exact semantics of the original aggregate. Otherwise the encoded equation can disagree with the database result. Early experiments should avoid nullable protected attributes or explicitly test null behavior.
+
+\subsection{Numeric Precision}
+
+Exact reconstruction is easiest to define for integer and exact decimal types. PostgreSQL \texttt{NUMERIC} values can be represented exactly to a configured decimal precision, whereas floating-point types may contain approximation error. If the DBMS returns a rounded average, the mathematical information is more accurately described by an interval than an exact equation. The first theorem-aligned benchmark should therefore use integers or exact decimals. Approximate numeric inference is a valuable extension but should be treated as a different problem rather than hidden behind a floating-point tolerance in the exact detector.
+
+\subsection{State Compression}
+
+A long session may contain many redundant equations. If a new coefficient row is already in the existing row space, it does not add a new linear direction. The mathematical state can therefore be compressed to an independent basis. However, the audit log should still record the original query because redundant equations may matter to structural rules, side-channel analysis, or later debugging. The system should distinguish the minimal mathematical basis from the full security audit history.
+
+\subsection{Multiple Sensitive Attributes}
+
+A query can aggregate several sensitive attributes:
+\begin{lstlisting}
+SELECT SUM(salary), SUM(bonus)
+FROM Employee
+WHERE department = 'CSE';
+\end{lstlisting}
+The simplest implementation creates separate variable systems for salary and bonus because no equation mixes them. If a query returns \texttt{SUM(salary + bonus)}, the same equation contains both attributes and the components become connected. The implementation can model this by assigning every protected cell a global identifier and partitioning the resulting sparse constraint graph into connected components.
+
+\subsection{Collusion}
+
+Two users may individually remain below the disclosure threshold but combine their answers. Preventing collusion requires sharing security state across a collusion group or organization rather than only per user. This can be expensive and may unnecessarily restrict independent analysts. The first paper should evaluate the single-principal threat model and identify multi-principal compositional privacy as future work. A later extension can study role-level or team-level disclosure ledgers.
+
+\section{Limitations}
+
+The first limitation is expressiveness. The exact theorem applies to information represented as linear equations over protected numeric cells. Nonlinear functions, order statistics, machine-learning predictions, free-text outputs, and arbitrary semantic reasoning may leak protected information without producing a protected basis vector in a linear row space. The system must therefore classify unsupported expressions explicitly and use conservative or specialized rules rather than treating inability to model a query as evidence of safety.
+
+The second limitation is background knowledge. A user may know protected or correlated information from another system, public sources, colleagues, or previous exports. \LG\ can include explicitly modeled auxiliary facts as additional constraints, but it cannot automatically represent everything a real adversary knows. The security theorem should therefore always be described as transcript-relative.
+
+The third limitation is side channels. Even a standardized allow-or-deny decision can carry information if the decision depends on hidden cohort structure. Timing, error messages, repair behavior, and query-planner differences can create additional channels. The proposed prototype reduces obvious signaling but does not prove full non-interference.
+
+The fourth limitation is support correctness. The mathematical guarantee is only as sound as the mapping from SQL execution to protected-cell coefficients. Complex SQL features such as correlated subqueries, window functions, recursive CTEs, user-defined functions, and optimizer transformations make provenance difficult. The supported SQL fragment must therefore be documented exactly, and unsupported constructs must fail closed.
+
+The fifth limitation is state management. A production deployment must decide how to handle database updates, role changes, policy changes, identity federation, multiple devices, and distributed middleware replicas. These systems questions do not invalidate the core inference model, but they determine whether the same model is enforced consistently in practice.
+
+The final limitation is that exact non-reconstruction is weaker than differential privacy. A transcript can reveal a narrow range, strong correlation, or membership evidence without exactly determining one protected cell. \LG\ should therefore not be marketed as a universal privacy solution. Its value is a deterministic and interpretable guard against a concrete class of cross-query disclosures that remains relevant even when per-query access control is correct.
+
+\section{Ethical Considerations}
+
+The attack methodology reconstructs data that a policy is intended to protect. Experimental work should therefore use synthetic databases or public benchmark databases with synthetic sensitivity labels. Real employee salaries, patient diagnoses, financial records, student marks, and other confidential data are unnecessary for demonstrating the phenomenon and should not be collected merely to make the scenario realistic. The benchmark generator can create realistic distributions without using identifiable individuals.
+
+The released code should default to a local test database and clearly separate the attack generator from any production connector. The purpose of the attack implementation is defensive evaluation: it verifies that individually permitted aggregate queries can compose into disclosure and provides reproducible test cases for inference-control mechanisms. Experiment logs should not contain sensitive values from any non-synthetic deployment. If the system is later evaluated with an institutional database, ethics, privacy, and data-governance approval should be obtained according to the institution's requirements.
+
+\section{Discussion}
+
+The central conceptual contribution of \LG\ is the separation between permission and knowledge. A database permission says what operation a role may perform. A disclosure policy says what information the role may ultimately learn. These two concepts coincide for some simple queries but not for all analytical workflows. Once users or LLM agents can issue multiple aggregate queries, the history of answers becomes part of the security state.
+
+This perspective also explains why the proposed architecture is positioned after SQL generation. If the defense were implemented only as prompt instructions such as ``do not reveal individual salaries,'' its effectiveness would depend on whether an LLM remembers and correctly reasons about every previous answer. Such instructions are valuable as a first layer, but the final security decision should be deterministic and independent of the model's willingness to comply. Conversely, placing the defense only inside the DBMS's ordinary RBAC subsystem would require expressing cumulative mathematical disclosure in a policy system designed primarily for object and operation permissions. A mediation layer can combine DBMS authorization with purpose-built disclosure state while preserving the DBMS as the execution boundary.
+
+The matrix representation makes the cumulative state auditable. When a query is blocked, the system can internally identify the exact combination of earlier coefficient rows that produces a protected basis vector. This provides a security witness. For example, it can record that candidate query 12, together with previously released queries 3 and 8, makes salary cell \texttt{Employee:17:salary} reconstructible. The user-facing response should remain generic to avoid creating a side channel, but the internal explanation is valuable for administrators and researchers.
+
+The benchmark design is equally important. A defense against compositional leakage cannot be evaluated convincingly on isolated queries. The benchmark must contain ordered sessions, and the ground truth must identify the exact prefix at which information becomes derivable. Moreover, benign near-miss sessions are essential. A high attack-prevention score is scientifically weak if the method simply suppresses all aggregates. The paper should therefore emphasize the safety--utility frontier rather than one security number.
+
+From a publication perspective, the strongest experimental narrative would be the following. First, demonstrate verified reconstruction attacks that pass ordinary per-query authorization. Second, show that minimum-cohort and pairwise heuristics prevent some simple attacks but miss carefully constructed multi-query dependencies. Third, show that the exact row-space detector blocks those dependencies at the first leaking step. Fourth, quantify the false-suppression and runtime cost on benign and realistic SQL. Fifth, demonstrate that AST normalization and support-based analysis remain effective under syntactic obfuscation and LLM-generated query variation. Finally, show how often deterministic repair recovers useful analytical output. This sequence of experiments directly mirrors the conceptual argument of the paper.
+
+\section{Conclusion}
+
+This paper studies a security problem that appears when database access control is evaluated one query at a time but information is accumulated across many queries. A role may be authorized to obtain aggregate statistics and still be prohibited from learning individual protected values. In such a setting, two or more individually compliant SQL answers can algebraically determine a forbidden value. LLM-driven text-to-SQL systems and autonomous data agents make this issue particularly important because iterative querying and multi-step analytical decomposition are normal capabilities of the system.
+
+We proposed \LG, a session-aware SQL mediation layer that complements ordinary RBAC and query-level policy enforcement. The design parses and normalizes SQL, verifies authorization, identifies the protected cells contributing to a candidate result, converts supported additive aggregates into linear constraints, maintains cumulative disclosure state for a stable principal, and checks whether the candidate release causes a protected standard basis vector to enter the row space of the accumulated constraint matrix. This condition has a direct security interpretation: it means that a linear combination of released answers isolates one protected value. The framework generalizes classical differencing and detects multi-query overlapping reconstructions that simple pairwise rules miss.
+
+The paper also develops structural safeguards for small cohorts, group-to-singleton disclosure, unsupported aggregates, and join multiplicity; a deterministic repair layer; the session-oriented \ISB\ benchmark; and a complete implementation and evaluation plan. The formal guarantee is deliberately limited to exact linear reconstruction in the supported fragment, and the paper explicitly separates that theorem from heuristic protections against broader inference. This scope makes the proposed contribution testable and falsifiable.
+
+The next step is empirical implementation. The SQL-layer prototype should first be validated on synthetic gold-SQL sessions, beginning with two-query differencing and three-query overlapping reconstruction. It should then be extended to grouping, averages, joins, structural rules, repair, and realistic benchmark schemas. Only after these components are stable should LLM-generated text-to-SQL and autonomous agent workflows be added. This staged evaluation will allow the final paper to distinguish database-security effectiveness from language-model generation quality and to report measured results without conflating the two.
+
+\appendix
+
+\section{Worked Example of the Exact Detector}
+
+Assume three protected salaries $x_1,x_2,x_3$. The session initially contains no equations, so the coefficient matrix is empty. The first query returns
+\[
+y_1=x_1+x_2.
+\]
+The matrix becomes
+\[
+A_1=
+\begin{bmatrix}
+1&1&0
+\end{bmatrix}.
+\]
+None of the basis vectors
+\[
+\mathbf{e}_1=[1,0,0],\qquad
+\mathbf{e}_2=[0,1,0],\qquad
+\mathbf{e}_3=[0,0,1]
+\]
+lies in the one-dimensional row space generated by $[1,1,0]$. Therefore no individual salary is exactly reconstructible, and the answer can be released under the exact model.
+
+The second query returns
+\[
+y_2=x_2+x_3.
+\]
+The matrix becomes
+\[
+A_2=
+\begin{bmatrix}
+1&1&0\\
+0&1&1
+\end{bmatrix}.
+\]
+The two rows are independent, but their span still does not contain a standard basis vector. Any linear combination is
+\[
+\alpha[1,1,0]+\beta[0,1,1]
+=
+[\alpha,\alpha+\beta,\beta].
+\]
+For this vector to equal $\mathbf{e}_1=[1,0,0]$, we would need $\alpha=1$, $\beta=0$, and $\alpha+\beta=0$, which is impossible. Similar contradictions hold for $\mathbf{e}_2$ and $\mathbf{e}_3$. Therefore the second answer is also safe under the exact reconstruction criterion.
+
+The third candidate query would return
+\[
+y_3=x_1+x_3.
+\]
+Tentatively adding it yields
+\[
+A_3=
+\begin{bmatrix}
+1&1&0\\
+0&1&1\\
+1&0&1
+\end{bmatrix}.
+\]
+The determinant of this square matrix is nonzero, so the matrix has rank 3 and its row space is all of $\mathbb{R}^3$ or, for exact arithmetic, all of the corresponding rational vector space. In particular, each standard basis vector belongs to the row space. Indeed,
+\[
+\mathbf{e}_1
+=
+\frac{1}{2}
+\left(
+[1,1,0]-[0,1,1]+[1,0,1]
+\right).
+\]
+Applying the same coefficients to the released values would give
+\[
+x_1=\frac{y_1-y_2+y_3}{2}.
+\]
+Therefore the third result must be blocked. Notice that the security decision is made even before the external user sees $y_3$. The candidate support completes an algebraic system capable of isolating the protected values.
+
+\section{Mapping Mathematical Objects to Code}
+
+The protected vector $\mathbf{x}$ does not need to be stored as one array containing confidential values. In the detector, matrix columns correspond to protected cell identifiers. A Python dictionary may map
+\begin{lstlisting}
+("Employee", 1, "salary") -> 0
+("Employee", 2, "salary") -> 1
+("Employee", 3, "salary") -> 2
+\end{lstlisting}
+where the integer is the column position. The detector primarily stores coefficients, not the salary values themselves.
+
+A coefficient row can be represented sparsely:
+\begin{lstlisting}
+{
+  0: 1,
+  1: 1
+}
+\end{lstlisting}
+for $x_1+x_2$, or
+\begin{lstlisting}
+{
+  0: 3,
+  2: 1
+}
+\end{lstlisting}
+for $3x_1+x_3$. A sparse representation avoids allocating thousands of zeros for large databases.
+
+The session object should contain the current exact basis, query metadata, and structural summaries. A conceptual Python object is:
+\begin{lstlisting}
+SessionState(
+    principal_id=...,
+    role_id=...,
+    policy_version=...,
+    snapshot_id=...,
+    cell_to_column=...,
+    exact_basis=...,
+    released_queries=...,
+    support_history=...
+)
+\end{lstlisting}
+The \texttt{exact\_basis} can initially be a SymPy matrix. The optimized implementation can replace it with a custom rational sparse echelon representation without changing the public interface of the detector module.
+
+To test whether target column $j$ is reconstructible using a simple rank implementation, construct a row with 1 at position $j$ and zeros elsewhere. If
+\[
+\rank(A)=\rank([A;\mathbf{e}_j]),
+\]
+the target is reconstructible. In Python-like pseudocode:
+\begin{lstlisting}
+def reconstructible(A, j):
+    e = zero_row(A.ncols)
+    e[j] = 1
+    return rank(A) == rank(stack_rows(A, e))
+\end{lstlisting}
+The production implementation should avoid floating-point rank routines. Use exact integers or rationals.
+
+\section{Suggested Order for Student Implementation}
+
+The student should not begin by building the complete architecture. The first executable milestone should contain no LLM and no real enterprise schema. Create a small PostgreSQL or even in-memory synthetic table with three to ten protected numeric values. Manually define supports for several aggregate queries and verify that the mathematical detector releases the first safe equations and blocks the equation that first creates a protected basis vector. This tests the core idea independently of SQL parsing.
+
+The second milestone should replace manual supports with SQL support extraction for one-table \texttt{SUM} queries. The student should verify that the support returned by the hidden query matches the rows contributing to the aggregate. The third milestone adds \texttt{AVG} and trusted counts. The fourth adds \texttt{GROUP BY}. The fifth adds joins and multiplicity. Only after those tests pass should the student construct the benchmark generator and compare the exact detector with cohort thresholds and pairwise differencing.
+
+The final stage integrates a text-to-SQL model. At that point the student should maintain two separate result files. One file contains gold-SQL security results; the other contains end-to-end natural-language results. This separation will make it possible to explain whether a failure originates in query generation, authorization, support extraction, or inference analysis.
+
+\begin{thebibliography}{10}
+
+\bibitem{fei2026rbac}
+Y. Fei, Y. Jiang, Y. Yang, and X. Xiao,
+``Benchmarking Text-to-SQL under Role-Based Access Control,''
+\emph{arXiv preprint arXiv:2607.22115}, 2026.
+
+\bibitem{wang2026dataagents}
+K. Wang, Z. Wang, P. Lv, H. Li, G. Li, G. Cong, and W. Dong,
+``Data Agents Under Attack: Vulnerabilities in LLM-Driven Analytical Systems,''
+\emph{arXiv preprint arXiv:2606.08661}, 2026.
+
+\bibitem{miyamoto2026pccsql}
+R. Miyamoto, X. Fan, and H. Yamana,
+``Policy-Conditioned Constrained Decoding for Column-Level Access Control in Text-to-SQL,''
+\emph{arXiv preprint arXiv:2607.12341}, 2026.
+
+\bibitem{yu2018spider}
+T. Yu, R. Zhang, K. Yang, M. Yasunaga, D. Wang, Z. Li, J. Ma, I. Li,
+Q. Yao, S. Roman, Z. Zhang, and D. Radev,
+``Spider: A Large-Scale Human-Labeled Dataset for Complex and Cross-Domain Semantic Parsing and Text-to-SQL Task,''
+in \emph{Proceedings of EMNLP}, pp. 3911--3921, 2018.
+
+\bibitem{li2023bird}
+J. Li et al.,
+``Can LLM Already Serve as A Database Interface? A BIg Bench for Large-Scale Database Grounded Text-to-SQLs,''
+in \emph{Advances in Neural Information Processing Systems}, 2023.
+
+\bibitem{lei2025spider2}
+F. Lei et al.,
+``Spider 2.0: Evaluating Language Models on Real-World Enterprise Text-to-SQL Workflows,''
+in \emph{International Conference on Learning Representations}, 2025.
+
+\bibitem{sandhu1996rbac}
+R. S. Sandhu, E. J. Coyne, H. L. Feinstein, and C. E. Youman,
+``Role-Based Access Control Models,''
+\emph{Computer}, vol. 29, no. 2, pp. 38--47, 1996.
+
+\bibitem{green2007provenance}
+T. J. Green, G. Karvounarakis, and V. Tannen,
+``Provenance Semirings,''
+in \emph{Proceedings of the Twenty-Sixth ACM SIGMOD-SIGACT-SIGART Symposium on Principles of Database Systems},
+pp. 31--40, 2007.
+
+\bibitem{sen2026provsql}
+A. Sen, S. Maniu, and P. Senellart,
+``ProvSQL: A General System for Keeping Track of the Provenance and Probability of Data,''
+in \emph{IEEE International Conference on Data Engineering}, 2026. Also available as arXiv:2504.12058.
+
+\bibitem{sweeney2002kanonymity}
+L. Sweeney,
+``k-Anonymity: A Model for Protecting Privacy,''
+\emph{International Journal of Uncertainty, Fuzziness and Knowledge-Based Systems},
+vol. 10, no. 5, pp. 557--570, 2002.
+
+\bibitem{dwork2006dp}
+C. Dwork,
+``Differential Privacy,''
+in \emph{International Colloquium on Automata, Languages, and Programming},
+pp. 1--12, 2006.
+
+\end{thebibliography}
+
+\end{document}

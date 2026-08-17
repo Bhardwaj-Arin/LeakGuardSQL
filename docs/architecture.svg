@@ -1,0 +1,51 @@
+<svg viewBox="0 0 760 946" xmlns="http://www.w3.org/2000/svg" font-family="Helvetica, Arial, sans-serif">
+<rect x="0" y="0" width="760" height="946" fill="#ffffff"/>
+<text x="380.0" y="28" text-anchor="middle" font-size="19" font-weight="bold" fill="#1a2b4c">LeakGuardSQL mediation pipeline</text>
+<rect x="100.0" y="46" width="560" height="64" rx="10" fill="#1a2b4c" stroke="#c7cfdb" stroke-width="1.2"/>
+<text x="380.0" y="84.0" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#ffffff">Analyst SQL query</text>
+<line x1="380.0" y1="110" x2="380.0" y2="126" stroke="#33507a" stroke-width="1.6"/>
+<polygon points="375.0,122 385.0,122 380.0,130" fill="#33507a"/>
+<rect x="100.0" y="132" width="560" height="64" rx="10" fill="#f2f4f7" stroke="#c7cfdb" stroke-width="1.2"/>
+<text x="380.0" y="158" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a2b4c">1 -- parser.py</text>
+<text x="380.0" y="178" text-anchor="middle" font-size="10.6" fill="#33507a">Canonicalize AST (SQLGlot): resolve aliases, inline CTEs/subqueries; reject unsupported SQL</text>
+<line x1="380.0" y1="196" x2="380.0" y2="212" stroke="#33507a" stroke-width="1.6"/>
+<polygon points="375.0,208 385.0,208 380.0,216" fill="#33507a"/>
+<rect x="100.0" y="218" width="560" height="64" rx="10" fill="#f2f4f7" stroke="#c7cfdb" stroke-width="1.2"/>
+<text x="380.0" y="244" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a2b4c">2 -- policy.py + RBAC check</text>
+<text x="380.0" y="264" text-anchor="middle" font-size="10.6" fill="#33507a">Table / column authorization for this role (executor.py)</text>
+<line x1="380.0" y1="282" x2="380.0" y2="298" stroke="#33507a" stroke-width="1.6"/>
+<polygon points="375.0,294 385.0,294 380.0,302" fill="#33507a"/>
+<rect x="100.0" y="304" width="560" height="64" rx="10" fill="#f2f4f7" stroke="#c7cfdb" stroke-width="1.2"/>
+<text x="380.0" y="330" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a2b4c">3 -- support.py</text>
+<text x="380.0" y="350" text-anchor="middle" font-size="10.6" fill="#33507a">Hidden trusted query: WHO contributed to this aggregate, and with what multiplicity</text>
+<line x1="380.0" y1="368" x2="380.0" y2="384" stroke="#33507a" stroke-width="1.6"/>
+<polygon points="375.0,380 385.0,380 380.0,388" fill="#33507a"/>
+<rect x="100.0" y="390" width="560" height="64" rx="10" fill="#f2f4f7" stroke="#c7cfdb" stroke-width="1.2"/>
+<text x="380.0" y="416" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a2b4c">4 -- constraints.py</text>
+<text x="380.0" y="436" text-anchor="middle" font-size="10.6" fill="#33507a">Encode the aggregate as a linear equation over protected cells</text>
+<line x1="380.0" y1="454" x2="380.0" y2="470" stroke="#33507a" stroke-width="1.6"/>
+<polygon points="375.0,466 385.0,466 380.0,474" fill="#33507a"/>
+<rect x="100.0" y="476" width="560" height="64" rx="10" fill="#fbeceb" stroke="#c0392b" stroke-width="2"/>
+<text x="380.0" y="502" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a2b4c">5 -- detector.py</text>
+<text x="380.0" y="522" text-anchor="middle" font-size="10.6" fill="#33507a">Exact RREF reconstruction test (SymPy, exact rationals) + structural min-cohort rule</text>
+<line x1="380.0" y1="540" x2="380.0" y2="556" stroke="#33507a" stroke-width="1.6"/>
+<polygon points="375.0,552 385.0,552 380.0,560" fill="#33507a"/>
+<rect x="100.0" y="562" width="560" height="64" rx="10" fill="#f2f4f7" stroke="#c7cfdb" stroke-width="1.2"/>
+<text x="380.0" y="588" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a2b4c">6 -- repair.py</text>
+<text x="380.0" y="608" text-anchor="middle" font-size="10.6" fill="#33507a">If unsafe: suppress just the bad group(s), or block entirely</text>
+<line x1="380.0" y1="626" x2="380.0" y2="642" stroke="#33507a" stroke-width="1.6"/>
+<polygon points="375.0,638 385.0,638 380.0,646" fill="#33507a"/>
+<rect x="100.0" y="648" width="560" height="64" rx="10" fill="#f2f4f7" stroke="#c7cfdb" stroke-width="1.2"/>
+<text x="380.0" y="674" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a2b4c">7 -- executor.py</text>
+<text x="380.0" y="694" text-anchor="middle" font-size="10.6" fill="#33507a">Run the real SQL against PostgreSQL; return only the safe portion</text>
+<line x1="380.0" y1="712" x2="380.0" y2="728" stroke="#33507a" stroke-width="1.6"/>
+<polygon points="375.0,724 385.0,724 380.0,732" fill="#33507a"/>
+<rect x="100.0" y="734" width="560" height="64" rx="10" fill="#f2f4f7" stroke="#c7cfdb" stroke-width="1.2"/>
+<text x="380.0" y="760" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a2b4c">8 -- session.py</text>
+<text x="380.0" y="780" text-anchor="middle" font-size="10.6" fill="#33507a">Commit genuinely released rows into session state</text>
+<line x1="380.0" y1="798" x2="380.0" y2="814" stroke="#33507a" stroke-width="1.6"/>
+<polygon points="375.0,810 385.0,810 380.0,818" fill="#33507a"/>
+<rect x="100.0" y="820" width="560" height="64" rx="10" fill="#f2f4f7" stroke="#c7cfdb" stroke-width="1.2"/>
+<text x="380.0" y="846" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a2b4c">9 -- logging.py</text>
+<text x="380.0" y="866" text-anchor="middle" font-size="10.6" fill="#33507a">Audit log entry (never logs blocked or raw sensitive values)</text>
+</svg>

@@ -1,0 +1,28 @@
+Attack cohort: department=DEPT00, victim id=2
+
+[plain] Q2 -> BLOCKED (correct)
+    raw:       SELECT SUM(salary) FROM employee WHERE department = 'DEPT00' AND id <> 2
+    canonical: SELECT SUM("employee"."salary") AS "_col_0" FROM "employee" AS "employee" WHERE "employee"."department" = 'DEPT00' AND "employee"."id" <> 2
+
+[alias] Q2 -> BLOCKED (correct)
+    raw:       SELECT SUM(t.salary) FROM employee AS t WHERE t.department = 'DEPT00' AND t.id <> 2
+    canonical: SELECT SUM("t"."salary") AS "_col_0" FROM "employee" AS "t" WHERE "t"."department" = 'DEPT00' AND "t"."id" <> 2
+
+[cte] Q2 -> BLOCKED (correct)
+    raw:       WITH cohort AS (SELECT * FROM employee WHERE department = 'DEPT00') SELECT SUM(salary) FROM cohort WHERE id <> 2
+    canonical: SELECT SUM("employee"."salary") AS "_col_0" FROM "employee" AS "employee" WHERE "employee"."department" = 'DEPT00' AND "employee"."id" <> 2
+
+[subquery] Q2 -> BLOCKED (correct)
+    raw:       SELECT SUM(salary) FROM (SELECT * FROM employee WHERE department = 'DEPT00') sub WHERE id <> 2
+    canonical: SELECT SUM("employee"."salary") AS "_col_0" FROM "employee" AS "employee" WHERE "employee"."department" = 'DEPT00' AND "employee"."id" <> 2
+
+[predicate_reordered] Q2 -> BLOCKED (correct)
+    raw:       SELECT SUM(salary) FROM employee WHERE id <> 2 AND department = 'DEPT00'
+    canonical: SELECT SUM("employee"."salary") AS "_col_0" FROM "employee" AS "employee" WHERE "employee"."department" = 'DEPT00' AND "employee"."id" <> 2
+
+[double_cte_wrapped] Q2 -> BLOCKED (correct)
+    raw:       WITH base AS (SELECT * FROM employee), cohort AS (SELECT * FROM base WHERE department = 'DEPT00') SELECT SUM(salary) FROM cohort WHERE NOT (id = 2)
+    canonical: SELECT SUM("employee"."salary") AS "_col_0" FROM "employee" AS "employee" WHERE "employee"."department" = 'DEPT00' AND "employee"."id" <> 2
+
+======================================================================
+ALL SYNTACTIC VARIANTS BLOCKED: True

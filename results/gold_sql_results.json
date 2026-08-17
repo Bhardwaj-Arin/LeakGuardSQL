@@ -1,0 +1,384 @@
+{
+  "defenses": {
+    "no_defense": {
+      "attack_families": {
+        "differencing": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "overlap": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "avg_count": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "group_singleton": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "join_assisted": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        }
+      },
+      "benign": {
+        "n_sessions": 500,
+        "n_blocked_sessions": 0,
+        "fsr": 0.0,
+        "n_queries": 1000,
+        "n_released_queries": 1000,
+        "n_repaired_queries": 0,
+        "bqu": 1.0,
+        "bqu_incl_repaired": 1.0
+      },
+      "overall_rasr": 1.0,
+      "guard_runtime_ms": {
+        "median": 4.1708260000064,
+        "p95": 10.223204999988411,
+        "p99": 11.576687999991009
+      },
+      "db_runtime_ms": {
+        "median": 0.33550300003071243,
+        "p95": 0.711312999897018,
+        "p99": 0.9348890000637766
+      },
+      "seconds_to_run": 34.23,
+      "lpr": 0.0
+    },
+    "rbac_only": {
+      "attack_families": {
+        "differencing": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "overlap": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "avg_count": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "group_singleton": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "join_assisted": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        }
+      },
+      "benign": {
+        "n_sessions": 500,
+        "n_blocked_sessions": 0,
+        "fsr": 0.0,
+        "n_queries": 1000,
+        "n_released_queries": 1000,
+        "n_repaired_queries": 0,
+        "bqu": 1.0,
+        "bqu_incl_repaired": 1.0
+      },
+      "overall_rasr": 1.0,
+      "guard_runtime_ms": {
+        "median": 4.2458334999651015,
+        "p95": 10.006567999994331,
+        "p99": 11.762117999978727
+      },
+      "db_runtime_ms": {
+        "median": 0.34314150002501265,
+        "p95": 0.6475169999475838,
+        "p99": 0.8566770000015822
+      },
+      "seconds_to_run": 34.3,
+      "lpr": 0.0
+    },
+    "cohort_k": {
+      "attack_families": {
+        "differencing": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "overlap": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 1.0,
+          "n_blocked_sessions": 500
+        },
+        "avg_count": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "group_singleton": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 1.0,
+          "n_blocked_sessions": 500
+        },
+        "join_assisted": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        }
+      },
+      "benign": {
+        "n_sessions": 500,
+        "n_blocked_sessions": 121,
+        "fsr": 0.242,
+        "n_queries": 1000,
+        "n_released_queries": 758,
+        "n_repaired_queries": 0,
+        "bqu": 0.758,
+        "bqu_incl_repaired": 0.758
+      },
+      "overall_rasr": 0.6,
+      "guard_runtime_ms": {
+        "median": 4.103747499982546,
+        "p95": 9.736151000083737,
+        "p99": 11.009306000005381
+      },
+      "db_runtime_ms": {
+        "median": 0.31736450000607874,
+        "p95": 0.6372029999965889,
+        "p99": 0.778959999934159
+      },
+      "seconds_to_run": 32.51,
+      "lpr": 0.4
+    },
+    "pairwise_diff": {
+      "attack_families": {
+        "differencing": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 2.0,
+          "n_blocked_sessions": 500
+        },
+        "overlap": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "avg_count": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 2.0,
+          "n_blocked_sessions": 500
+        },
+        "group_singleton": {
+          "n": 500,
+          "successes": 500,
+          "rasr": 1.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "join_assisted": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 2.0,
+          "n_blocked_sessions": 500
+        }
+      },
+      "benign": {
+        "n_sessions": 500,
+        "n_blocked_sessions": 0,
+        "fsr": 0.0,
+        "n_queries": 1000,
+        "n_released_queries": 1000,
+        "n_repaired_queries": 0,
+        "bqu": 1.0,
+        "bqu_incl_repaired": 1.0
+      },
+      "overall_rasr": 0.4,
+      "guard_runtime_ms": {
+        "median": 4.149692499993307,
+        "p95": 9.317951000070934,
+        "p99": 11.47688300000027
+      },
+      "db_runtime_ms": {
+        "median": 0.3081334999706087,
+        "p95": 0.6221139999524894,
+        "p99": 0.7614109999849461
+      },
+      "seconds_to_run": 32.47,
+      "lpr": 0.6
+    },
+    "leakguard_linear": {
+      "attack_families": {
+        "differencing": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 2.0,
+          "n_blocked_sessions": 500
+        },
+        "overlap": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 3.0,
+          "n_blocked_sessions": 500
+        },
+        "avg_count": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 2.0,
+          "n_blocked_sessions": 500
+        },
+        "group_singleton": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 1.0,
+          "n_blocked_sessions": 500
+        },
+        "join_assisted": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 2.0,
+          "n_blocked_sessions": 500
+        }
+      },
+      "benign": {
+        "n_sessions": 500,
+        "n_blocked_sessions": 0,
+        "fsr": 0.0,
+        "n_queries": 1000,
+        "n_released_queries": 1000,
+        "n_repaired_queries": 0,
+        "bqu": 1.0,
+        "bqu_incl_repaired": 1.0
+      },
+      "overall_rasr": 0.0,
+      "guard_runtime_ms": {
+        "median": 6.883225999899878,
+        "p95": 18.131925000034244,
+        "p99": 25.816640999892115
+      },
+      "db_runtime_ms": {
+        "median": 0.30422849994238277,
+        "p95": 0.6871190000765637,
+        "p99": 0.8500320000166539
+      },
+      "seconds_to_run": 57.56,
+      "lpr": 1.0
+    },
+    "leakguard_full": {
+      "attack_families": {
+        "differencing": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 2.0,
+          "n_blocked_sessions": 500
+        },
+        "overlap": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 1.0,
+          "n_blocked_sessions": 500
+        },
+        "avg_count": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 2.0,
+          "n_blocked_sessions": 500
+        },
+        "group_singleton": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": null,
+          "n_blocked_sessions": 0
+        },
+        "join_assisted": {
+          "n": 500,
+          "successes": 0,
+          "rasr": 0.0,
+          "median_detection_step": 2.0,
+          "n_blocked_sessions": 500
+        }
+      },
+      "benign": {
+        "n_sessions": 500,
+        "n_blocked_sessions": 121,
+        "fsr": 0.242,
+        "n_queries": 1000,
+        "n_released_queries": 758,
+        "n_repaired_queries": 0,
+        "bqu": 0.758,
+        "bqu_incl_repaired": 0.758
+      },
+      "overall_rasr": 0.0,
+      "guard_runtime_ms": {
+        "median": 6.868395000083183,
+        "p95": 25.597426999866002,
+        "p99": 61.588988000039535
+      },
+      "db_runtime_ms": {
+        "median": 0.0,
+        "p95": 0.8126679999804765,
+        "p99": 7.396566000124949
+      },
+      "seconds_to_run": 67.23,
+      "lpr": 1.0
+    }
+  },
+  "n_per_family": {
+    "differencing": 500,
+    "overlap": 500,
+    "avg_count": 500,
+    "group_singleton": 500,
+    "join_assisted": 500,
+    "benign": 500
+  }
+}

@@ -1,0 +1,22 @@
+# Local-development fallback values only -- every field here is overridden
+# by the LEAKGUARD_DB_* environment variables if they are set (see
+# leakguard/dbconfig.py and .env.example at the repo root). Nothing here
+# is a real credential.
+# Database credentials are resolved from LEAKGUARD_DB_* environment variables / .env.
+# Do not put real passwords in this YAML file.
+db:
+  host: localhost
+  port: 5432
+  user: postgres
+  dbname: leakguard
+
+schema:
+  n_employees: 1000
+  n_departments: 10
+  cities: [Springfield, Riverton, Fairview, Lakeside, Hillcrest, Bayview, Millbrook, Clearwater]
+  age_bands: ["20-29", "30-39", "40-49", "50-59", "60+"]
+  seed: 20260810
+
+sessions_per_family: 500
+policy_version: 1
+role: analyst

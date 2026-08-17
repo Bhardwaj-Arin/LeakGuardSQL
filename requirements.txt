@@ -1,0 +1,7 @@
+sqlglot>=30.0
+sympy>=1.13
+psycopg2-binary>=2.9
+PyYAML>=6.0
+pandas>=2.0
+streamlit>=1.32
+python-dotenv>=1.0

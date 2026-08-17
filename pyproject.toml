@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leakguardsql"
+version = "0.1.0"
+description = "A session-aware SQL mediation firewall that blocks multi-query aggregate reconstruction attacks using exact linear algebra."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "sqlglot>=30.0",
+    "sympy>=1.13",
+    "psycopg2-binary>=2.9",
+    "PyYAML>=6.0",
+    "pandas>=2.0",
+    "streamlit>=1.32",
+    "python-dotenv>=1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["leakguard*"]
